@@ -13,14 +13,23 @@ func TestPinConcurrentResults(t *testing.T) {
 	now := time.Unix(1000, 0)
 	key := PinKey{Instance: 1, Host: "flow.example.test", Port: 443, Network: C.TCP}
 	generation := PinGeneration{Membership: 1, Target: "Match [test]"}
-	cache := NewPinCache(8, time.Minute)
-
-	first := cache.Begin(key, generation, 1, now)
-	second := cache.Begin(key, generation, 2, now)
-	require.True(t, cache.Publish(second, 2, now))
-	require.False(t, cache.Publish(first, 1, now.Add(time.Second)))
-	require.False(t, cache.Fail(first, 2))
-	require.EqualValues(t, 2, cache.Begin(key, generation, 3, now).Winner)
+	for _, tc := range []struct {
+		name   string
+		winner uint32
+	}{
+		{"older dial completes first", 1},
+		{"newer dial completes first", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := NewPinCache(8, time.Minute)
+			attempts := [2]PinAttempt{cache.Begin(key, generation, 1, now), cache.Begin(key, generation, 2, now)}
+			loser := 3 - tc.winner
+			require.True(t, cache.Publish(attempts[tc.winner-1], tc.winner, now))
+			require.False(t, cache.Publish(attempts[loser-1], loser, now.Add(time.Second)))
+			require.False(t, cache.Fail(attempts[loser-1], tc.winner))
+			require.Equal(t, tc.winner, cache.Begin(key, generation, 3, now).Winner)
+		})
+	}
 }
 
 func TestPinFailureChecksVersionAndWinner(t *testing.T) {
