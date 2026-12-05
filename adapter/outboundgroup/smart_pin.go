@@ -4,6 +4,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/metacubex/mihomo/adapter/provider"
 	"github.com/metacubex/mihomo/component/smart"
 	C "github.com/metacubex/mihomo/constant"
 )
@@ -196,4 +197,23 @@ func (s *Smart) hasMember(proxy C.Proxy) bool {
 		}
 	}
 	return false
+}
+
+// holdMemberFeedback checks object identity while holding the same barrier that
+// publishes provider replacements. The caller must release it after committing
+// feedback, and must do network work outside the barrier.
+func (s *Smart) holdMemberFeedback(proxy C.Proxy) (release func(), ok bool) {
+	release = provider.HoldProxyMembership()
+	if !s.hasMember(proxy) {
+		release()
+		return nil, false
+	}
+	return release, true
+}
+
+func (s *Smart) applyExitFeedback(proxy C.Proxy, apply func()) {
+	if release, ok := s.holdMemberFeedback(proxy); ok {
+		defer release()
+		apply()
+	}
 }

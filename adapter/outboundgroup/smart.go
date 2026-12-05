@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/metacubex/mihomo/adapter/provider"
 	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/common/callback"
 	N "github.com/metacubex/mihomo/common/net"
@@ -33,7 +34,7 @@ import (
 	"github.com/metacubex/mihomo/component/smart/lightgbm"
 	"github.com/metacubex/mihomo/component/smart/tcpstats"
 	C "github.com/metacubex/mihomo/constant"
-	"github.com/metacubex/mihomo/constant/provider"
+	P "github.com/metacubex/mihomo/constant/provider"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/tunnel"
 	"github.com/metacubex/mihomo/tunnel/statistic"
@@ -185,7 +186,7 @@ type connQuality struct {
 	strikeEvidence bool
 }
 
-func NewSmart(option GroupCommonOption, smartOption SmartOption, emptyFallback C.Proxy, providers []provider.ProxyProvider) (*Smart, error) {
+func NewSmart(option GroupCommonOption, smartOption SmartOption, emptyFallback C.Proxy, providers []P.ProxyProvider) (*Smart, error) {
 	if option.URL == "" {
 		option.URL = C.DefaultTestURL
 	}
@@ -692,7 +693,7 @@ func (s *Smart) MarshalJSON() ([]byte, error) {
 	})
 }
 
-func (s *Smart) Providers() []provider.ProxyProvider {
+func (s *Smart) Providers() []P.ProxyProvider {
 	return s.providers
 }
 
@@ -1337,30 +1338,6 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 		return
 	}
 
-	s.exitWatch.MaybeProbe(s.ctx, proxy)
-	if s.testUrlHost != "" && strings.EqualFold(metadata.Host, s.testUrlHost) {
-		return
-	}
-	// failure flood suppression: short-circuit heavy work when recent failures reach the threshold to avoid a disconnect storm (including Direct nodes)
-	now := time.Now().Unix()
-	if err == nil {
-		s.suppressStats.Store(false)
-		s.suppressCount.Store(0)
-	} else {
-		if now-s.suppressLast.Load() > int64(floodWindow.Seconds()) {
-			s.suppressCount.Store(0)
-		}
-		s.suppressLast.Store(now)
-		if s.suppressCount.Add(1) >= floodThreshold {
-			if s.suppressStats.CompareAndSwap(false, true) {
-				s.store.ClearFloodRecordsByGroup(s.Name(), s.configName)
-			}
-		}
-		if s.suppressStats.Load() {
-			return
-		}
-	}
-
 	var lossRate float64
 	var cumulLossRate float64
 	var calculatedWeight float64
@@ -1368,11 +1345,15 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 
 	proxyName := proxy.Name()
 	isUDP := metadata.NetWork == C.UDP
+	isHealthCheck := s.testUrlHost != "" && strings.EqualFold(metadata.Host, s.testUrlHost)
 
 	target := metadata.SmartTarget
 	wildcardTarget := metadata.WildcardTarget
 	cacheKey := smart.FormatDBKey(smart.KeyTypeStats, s.configName, s.Name(), target, proxyName)
-	asnNumber := s.getASNCode(metadata)
+	var asnNumber string
+	if !isHealthCheck {
+		asnNumber = s.getASNCode(metadata)
+	}
 	priorityFactor := s.getPriorityFactor(proxyName)
 
 	asnDisplay := "unknown"
@@ -1397,6 +1378,20 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 	weightType := smart.WeightTypeTCP
 	if isUDP {
 		weightType = smart.WeightTypeUDP
+	}
+
+	release, current := s.holdMemberFeedback(proxy)
+	if !current {
+		return
+	}
+	defer release()
+
+	s.exitWatch.MaybeProbe(s.ctx, proxy)
+	if isHealthCheck {
+		return
+	}
+	if s.suppressConnectionStats(err) {
+		return
 	}
 
 	lock := smart.GetTargetNodeLock(target, s.Name(), proxyName)
@@ -1556,6 +1551,24 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 	// so a console level above debug does not mean the line is unwanted
 	s.logConnectionStats(err, statsSnapshot, metadata, calculatedWeight/priorityFactor, priorityFactor, addressDisplay, proxyName,
 		connectTime, latency, uploadTotalMB, downloadTotalMB, maxUploadRateKB, maxDownloadRateKB, connectionDuration, ModelPredicted, lossRate, cumulLossRate)
+}
+
+// Short-circuit heavy work when recent failures reach the flood threshold.
+func (s *Smart) suppressConnectionStats(err error) bool {
+	if err == nil {
+		s.suppressStats.Store(false)
+		s.suppressCount.Store(0)
+		return false
+	}
+	now := time.Now().Unix()
+	if now-s.suppressLast.Load() > int64(floodWindow.Seconds()) {
+		s.suppressCount.Store(0)
+	}
+	s.suppressLast.Store(now)
+	if s.suppressCount.Add(1) >= floodThreshold && s.suppressStats.CompareAndSwap(false, true) {
+		s.store.ClearFloodRecordsByGroup(s.Name(), s.configName)
+	}
+	return s.suppressStats.Load()
 }
 
 func (s *Smart) registerClosureMetricsCallback(c C.Conn, proxy C.Proxy, metadata *C.Metadata, connectTime int64, firstReadLatency *atomic.Int64, firstReadErr *atomic.TypedValue[error], observedReadErr *atomic.TypedValue[error], observedWriteErr *atomic.TypedValue[error]) C.Conn {
@@ -1770,7 +1783,10 @@ func (s *Smart) checkNodesStable() {
 		return
 	}
 
-	proxies := s.GetProxies(true)
+	s.Touch()
+	release := provider.HoldProxyMembership()
+	defer release()
+	proxies := s.GetProxies(false)
 	nodesToBlock := make(map[string]*smart.NodeState, len(proxies))
 	now := time.Now().Unix()
 	blockedUntil := time.Now().Add(checkInterval + 2*time.Minute).Unix()
@@ -2029,7 +2045,12 @@ func (s *Smart) checkHostStatus() {
 				}
 				metadata := &C.Metadata{Host: it.host, WildcardTarget: it.wildcardTarget}
 				verdict := s.probeVerdict(p, it.host)
+				release, current := s.holdMemberFeedback(p)
+				if !current {
+					continue
+				}
 				cleared := s.applyNodeAnswer(p, metadata, it.wildcardTarget, it.nodeName, verdict)
+				release()
 				switch verdict.Action {
 				case smart.VerdictReachable:
 					if cleared {
@@ -2057,26 +2078,33 @@ sendLoop:
 	wg.Wait()
 }
 
-// The verdict lands after its connection is gone, outside the (target, node) stats lock, so the pin,
-// the membership and the stop-loss have to be re-checked before anything is written.
+// The caller holds membership while scheduling the probe. Its result checks
+// membership again under the same barrier after the network request.
 func (s *Smart) probeAfterClose(metadata *C.Metadata, proxy C.Proxy, eligible bool) {
 	now := time.Now()
+	nodeName := proxy.Name()
+	// This throttle describes work in flight for one outbound, not the history
+	// shared by a name. Use the adapter's ID without retaining the transport.
+	var instance any = proxy
+	if adapter, ok := proxy.Adapter().(interface{ Id() string }); ok {
+		instance = adapter.Id()
+	}
 	if smart.HostBackedOff(s.configName, s.Name(), metadata.Host) {
-		log.Debugln("[Smart] Probe skipped for host [%s] on node [%s], the host is backed off", metadata.Host, proxy.Name())
+		log.Debugln("[Smart] Probe skipped for host [%s] on node [%s], the host is backed off", metadata.Host, nodeName)
 		return
 	}
-	if !s.probeThrottle.AllowNode(metadata.WildcardTarget, proxy.Name(), now) {
+	if !s.probeThrottle.AllowNode(metadata.WildcardTarget, instance, now) {
 		if eligible {
 			reason := ""
-			if s.probeThrottle.PendingFor(metadata.WildcardTarget, proxy.Name(), now) > stalledProbeGrace {
+			if s.probeThrottle.PendingFor(metadata.WildcardTarget, instance, now) > stalledProbeGrace {
 				reason = "stalled probe"
-			} else if s.probeThrottle.Unproven(metadata.WildcardTarget, proxy.Name()) {
+			} else if s.probeThrottle.Unproven(metadata.WildcardTarget, instance) {
 				reason = "probe unproven"
 			}
 			if reason != "" {
-				s.probeThrottle.ClearUnproven(metadata.WildcardTarget, proxy.Name())
-				s.markNodeFailure(metadata, proxy.Name(), true, true, blockCodeStalled, stalledProbeTTL)
-				log.Debugln("[Smart] Probe Group: [%s] - Node: [%s] - Host: [%s] avoided for [%s]: [%s]", s.Name(), proxy.Name(), metadata.Host, stalledProbeTTL, reason)
+				s.probeThrottle.ClearUnproven(metadata.WildcardTarget, instance)
+				s.markNodeFailure(metadata, nodeName, true, true, blockCodeStalled, stalledProbeTTL)
+				log.Debugln("[Smart] Probe Group: [%s] - Node: [%s] - Host: [%s] avoided for [%s]: [%s]", s.Name(), nodeName, metadata.Host, stalledProbeTTL, reason)
 			}
 		}
 		return
@@ -2089,43 +2117,51 @@ func (s *Smart) probeAfterClose(metadata *C.Metadata, proxy C.Proxy, eligible bo
 		return
 	}
 
-	s.probeThrottle.MarkPending(metadata.WildcardTarget, proxy.Name(), now)
+	s.probeThrottle.MarkPending(metadata.WildcardTarget, instance, now)
 	clone := metadata.Clone()
-	nodeName := proxy.Name()
 	go func() {
 		defer done()
-		defer s.probeThrottle.ClearPending(clone.WildcardTarget, nodeName)
+		defer s.probeThrottle.ClearPending(clone.WildcardTarget, instance)
 
 		verdict := s.probeVerdict(proxy, clone.Host)
-		if s.manualSelection.Load().name != "" || !s.hasMember(proxy) {
-			return
-		}
-		if verdict.Action == smart.VerdictIgnore {
-			if verdict.Unproven {
-				at := time.Now()
-				s.probeThrottle.MarkUnproven(clone.WildcardTarget, nodeName, at)
-				s.probeThrottle.NoteFailure(clone.WildcardTarget, nodeName, at)
-			}
-			log.Debugln("[Smart] Probe Group: [%s] - Node: [%s] - Host: [%s] ignored answer [%s]", s.Name(), nodeName, clone.Host, verdict.Reason)
-			return
-		}
-		s.probeThrottle.ClearUnproven(clone.WildcardTarget, nodeName)
-		if _, wtBlocked := s.store.GetHostStatus(s.Name(), s.configName, clone.WildcardTarget, int(s.hostFailLimit.Load()), clone.SmartTarget); wtBlocked {
-			return
-		}
-
-		if verdict.Action == smart.VerdictReachable {
-			if cleared := s.applyNodeAnswer(proxy, clone, clone.WildcardTarget, nodeName, verdict); cleared {
-				log.Debugln("[Smart] Exit suspicion [%s] target [%s] cleared by node [%s]", s.Name(), clone.WildcardTarget, nodeName)
-			}
-			log.Debugln("[Smart] Probe Group: [%s] - Node: [%s] - Host: [%s] recovered [%s]", s.Name(), nodeName, clone.Host, verdict.Reason)
-			return
-		}
-
-		s.probeThrottle.NoteFailure(clone.WildcardTarget, nodeName, time.Now())
-		s.applyNodeAnswer(proxy, clone, clone.WildcardTarget, nodeName, verdict)
-		log.Debugln("[Smart] Probe Group: [%s] - Node: [%s] - Host: [%s] avoided for [%s]: [%s]", s.Name(), nodeName, clone.Host, verdict.TTL, verdict.Reason)
+		s.commitCloseProbe(proxy, clone, nodeName, instance, verdict)
 	}()
+}
+
+func (s *Smart) commitCloseProbe(proxy C.Proxy, clone *C.Metadata, nodeName string, instance any, verdict smart.Verdict) {
+	release, current := s.holdMemberFeedback(proxy)
+	if !current {
+		return
+	}
+	defer release()
+	if s.manualSelection.Load().name != "" {
+		return
+	}
+	if verdict.Action == smart.VerdictIgnore {
+		if verdict.Unproven {
+			at := time.Now()
+			s.probeThrottle.MarkUnproven(clone.WildcardTarget, instance, at)
+			s.probeThrottle.NoteFailure(clone.WildcardTarget, instance, at)
+		}
+		log.Debugln("[Smart] Probe Group: [%s] - Node: [%s] - Host: [%s] ignored answer [%s]", s.Name(), nodeName, clone.Host, verdict.Reason)
+		return
+	}
+	s.probeThrottle.ClearUnproven(clone.WildcardTarget, instance)
+	if _, wtBlocked := s.store.GetHostStatus(s.Name(), s.configName, clone.WildcardTarget, int(s.hostFailLimit.Load()), clone.SmartTarget); wtBlocked {
+		return
+	}
+
+	if verdict.Action == smart.VerdictReachable {
+		if cleared := s.applyNodeAnswer(proxy, clone, clone.WildcardTarget, nodeName, verdict); cleared {
+			log.Debugln("[Smart] Exit suspicion [%s] target [%s] cleared by node [%s]", s.Name(), clone.WildcardTarget, nodeName)
+		}
+		log.Debugln("[Smart] Probe Group: [%s] - Node: [%s] - Host: [%s] recovered [%s]", s.Name(), nodeName, clone.Host, verdict.Reason)
+		return
+	}
+
+	s.probeThrottle.NoteFailure(clone.WildcardTarget, instance, time.Now())
+	s.applyNodeAnswer(proxy, clone, clone.WildcardTarget, nodeName, verdict)
+	log.Debugln("[Smart] Probe Group: [%s] - Node: [%s] - Host: [%s] avoided for [%s]: [%s]", s.Name(), nodeName, clone.Host, verdict.TTL, verdict.Reason)
 }
 
 func (s *Smart) noteExitEvidence(proxy C.Proxy, host, target, node, reason string) {
@@ -2168,10 +2204,11 @@ func (s *Smart) InitSmart() {
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 
 	s.exitWatch = smart.NewExitWatcher(smart.ExitWatcherOptions{
-		Name:    s.Name(),
-		Config:  s.configName,
-		Store:   s.store,
-		WantASN: func() bool { return s.preferASN },
+		Name:          s.Name(),
+		Config:        s.configName,
+		Store:         s.store,
+		WantASN:       func() bool { return s.preferASN },
+		ApplyFeedback: s.applyExitFeedback,
 	})
 
 	smartInitOnce.Do(func() {

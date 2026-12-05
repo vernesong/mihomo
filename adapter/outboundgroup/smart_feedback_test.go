@@ -1,11 +1,13 @@
 package outboundgroup
 
 import (
+	"context"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/metacubex/mihomo/component/smart"
+	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
 	"github.com/metacubex/mihomo/tunnel/statistic"
 	"github.com/stretchr/testify/require"
@@ -47,6 +49,7 @@ func TestSmartExitPinReturnsToWeightedRank(t *testing.T) {
 			require.Same(t, a, oldPlan.pinnedProxy())
 
 			target := destination.WildcardTarget
+			defer group.exitWatch.Clear(target, "A")
 			require.False(t, group.exitWatch.Note(target, "A"))
 			if confirmation == "control last" {
 				require.False(t, group.exitWatch.Note(target, "witness"))
@@ -170,4 +173,114 @@ func TestSmartFeedbackDiscardsRetiredSameNameSample(t *testing.T) {
 	group.recordConnectionStats(nextMeta, next, 20, 0, 0, 0, 0, 0, 0, nil, nil, nil)
 	require.EqualValues(t, 1, record.Success())
 	require.EqualValues(t, 20, record.ConnectTime())
+}
+
+func TestSmartFeedbackDiscardsRetiredHTTPVerdict(t *testing.T) {
+	old, next := newPinTestProxy('N'), newPinTestProxy('N')
+	group := newLifecycleSmart(t, old)
+	provider := &pinTestProvider{ProxyProvider: group.GroupBase.providers[0]}
+	provider.replace(old)
+	group.GroupBase.providers = []P.ProxyProvider{provider}
+	metadata := lifecycleDestination(443)
+	metadata.Type = C.HTTP
+	group.classifyTarget(metadata)
+
+	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	old.probe = func(ctx context.Context, _ string) (*smart.ProbeResult, error) {
+		close(entered)
+		select {
+		case <-release:
+			return &smart.ProbeResult{StatusCode: 429}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	go func() {
+		defer close(done)
+		verdict := group.probeVerdict(old, metadata.Host)
+		group.commitCloseProbe(old, metadata, "N", old, verdict)
+	}()
+	awaitFeedbackBarrier(t, entered)
+	provider.replace(next)
+	expectPinTCPRoute(t, group, 443, 'N')
+	close(release)
+	awaitFeedbackBarrier(t, done)
+	status := func() map[string]int {
+		failed, _ := group.store.GetHostStatus(group.Name(), group.configName, metadata.WildcardTarget, int(group.hostFailLimit.Load()))
+		return failed
+	}
+	require.NotContains(t, status(), "N")
+	group.commitCloseProbe(next, metadata, "N", next, smart.ClassifyResponse(429, nil, nil, time.Now()))
+	require.Contains(t, status(), "N", "the current outbound's refusal must still contribute")
+}
+
+type smartExitFeedbackProxy struct {
+	*pinTestProxy
+	probeExit func(context.Context) (*smart.ExitProbeResult, error)
+}
+
+func (p *smartExitFeedbackProxy) ExitProbe(ctx context.Context, _ bool) (*smart.ExitProbeResult, error) {
+	return p.probeExit(ctx)
+}
+
+func (p *smartExitFeedbackProxy) TargetExitProbe(ctx context.Context, _ string, _ bool) (*smart.ExitProbeResult, error) {
+	return p.probeExit(ctx)
+}
+
+func awaitFeedbackBarrier(t *testing.T, signal <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-signal:
+	case <-time.After(lifecycleTimeout):
+		t.Fatal("feedback did not reach the barrier")
+	}
+}
+
+func TestSmartFeedbackDiscardsRetiredExitProbe(t *testing.T) {
+	for _, target := range []string{"", "*.example.test"} {
+		t.Run("target="+target, func(t *testing.T) {
+			entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{}, 2)
+			old := &smartExitFeedbackProxy{pinTestProxy: newPinTestProxy('N'), probeExit: func(ctx context.Context) (*smart.ExitProbeResult, error) {
+				close(entered)
+				select {
+				case <-release:
+					return &smart.ExitProbeResult{Region: "US", Key: "retired"}, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}}
+			next := &smartExitFeedbackProxy{pinTestProxy: newPinTestProxy('N'), probeExit: func(context.Context) (*smart.ExitProbeResult, error) {
+				return &smart.ExitProbeResult{Region: "DE", Key: "current"}, nil
+			}}
+			group := newLifecycleSmart(t, old)
+			provider := &pinTestProvider{ProxyProvider: group.GroupBase.providers[0]}
+			provider.replace(old)
+			group.GroupBase.providers = []P.ProxyProvider{provider}
+			group.exitWatch = smart.NewExitWatcher(smart.ExitWatcherOptions{
+				Name: group.Name(), Config: group.configName, Store: group.store,
+				ApplyFeedback: func(proxy C.Proxy, apply func()) {
+					group.applyExitFeedback(proxy, apply)
+					done <- struct{}{}
+				},
+			})
+			probe := func(proxy C.Proxy) {
+				if target == "" {
+					group.exitWatch.MaybeProbe(group.ctx, proxy)
+				} else {
+					group.exitWatch.MaybeProbeTarget(group.ctx, proxy, target, "N", "echo.example.test")
+				}
+			}
+			probe(old)
+			awaitFeedbackBarrier(t, entered)
+			provider.replace(next)
+			probe(next)
+			awaitFeedbackBarrier(t, done)
+			region, _ := group.exitWatch.Label(target, "N")
+			require.Equal(t, "DE", region)
+			close(release)
+			awaitFeedbackBarrier(t, done)
+			region, _ = group.exitWatch.Label(target, "N")
+			require.Equal(t, "DE", region)
+		})
+	}
 }

@@ -132,8 +132,9 @@ type ExitWatcher struct {
 	config         string
 	store          *Store
 	wantASN        func() bool
-	inflight       xsync.Map[string, struct{}]
-	targetInflight xsync.Map[targetNodeKey, struct{}]
+	applyFeedback  func(C.Proxy, func())
+	inflight       xsync.Map[C.Proxy, struct{}]
+	targetInflight xsync.Map[exitProbeKey, struct{}]
 	seeded         xsync.Map[string, struct{}]
 	regions        SuspectTracker
 	asns           SuspectTracker
@@ -149,6 +150,13 @@ type ExitWatcherOptions struct {
 	Config  string
 	Store   *Store
 	WantASN func() bool
+	// ApplyFeedback commits a probe result while its originating proxy is still a member.
+	ApplyFeedback func(C.Proxy, func())
+}
+
+type exitProbeKey struct {
+	target string
+	proxy  C.Proxy
 }
 
 func (e *TraceUnanswerableError) Error() string { return e.Reason }
@@ -799,7 +807,11 @@ func (t *SuspectTracker) pruneIfDueLocked(now time.Time) {
 }
 
 func NewExitWatcher(options ExitWatcherOptions) *ExitWatcher {
-	return &ExitWatcher{name: options.Name, config: options.Config, store: options.Store, wantASN: options.WantASN}
+	apply := options.ApplyFeedback
+	if apply == nil {
+		apply = func(_ C.Proxy, feedback func()) { feedback() }
+	}
+	return &ExitWatcher{name: options.Name, config: options.Config, store: options.Store, wantASN: options.WantASN, applyFeedback: apply}
 }
 
 // TryStartExitProbe takes one exit probe slot; the returned function releases it.
@@ -824,15 +836,15 @@ func (w *ExitWatcher) MaybeProbe(parent context.Context, proxy C.Proxy) {
 	if !w.Due(node, exitRegionTTL, exitProbeRetryGap, now) {
 		return
 	}
-	if _, loaded := w.inflight.LoadOrStore(node, struct{}{}); loaded {
+	if _, loaded := w.inflight.LoadOrStore(proxy, struct{}{}); loaded {
 		return
 	}
-	w.startProbe(parent, prober, node)
+	w.startProbe(parent, proxy, prober, node)
 }
 
-func (w *ExitWatcher) startProbe(parent context.Context, prober ExitProber, node string) {
+func (w *ExitWatcher) startProbe(parent context.Context, proxy C.Proxy, prober ExitProber, node string) {
 	go func() {
-		defer w.inflight.Delete(node)
+		defer w.inflight.Delete(proxy)
 
 		done, ok := TryStartExitProbe()
 		if !ok {
@@ -848,28 +860,30 @@ func (w *ExitWatcher) startProbe(parent context.Context, prober ExitProber, node
 
 		wantASN := w.wantASN != nil && w.wantASN()
 		result, err := prober.ExitProbe(ctx, wantASN)
-		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+		w.applyFeedback(proxy, func() {
+			if err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+					return
+				}
+				failedAt := time.Now()
+				w.NoteFailure(node, failedAt)
+				w.storeExitFailure(node, failedAt)
+				log.Debugln("[Smart] Exit probe [%s] node [%s] failed: %s", w.name, node, err.Error())
 				return
 			}
-			failedAt := time.Now()
-			w.NoteFailure(node, failedAt)
-			w.storeExitFailure(node, failedAt)
-			log.Debugln("[Smart] Exit probe [%s] node [%s] failed: %s", w.name, node, err.Error())
-			return
-		}
 
-		w.Store(node, ExitInfo{Region: result.Region, ASN: result.ASN, Key: result.Key}, time.Now())
-		log.Debugln("[Smart] Exit probe [%s] node [%s] -> [%s]", w.name, node, describeExit(result.Region, result.ASN))
-		w.storeExitState(node, w.Info(node))
-		for _, target := range w.Release(node) {
-			log.Debugln("[Smart] Exit refusal released [%s] target [%s] node [%s]", w.name, target, node)
-			w.confirm(target, node)
-		}
-		for _, target := range w.ReleaseSuccess(node) {
-			log.Debugln("[Smart] Exit control released [%s] target [%s] node [%s]", w.name, target, node)
-			w.NoteSuccess(target, node)
-		}
+			w.Store(node, ExitInfo{Region: result.Region, ASN: result.ASN, Key: result.Key}, time.Now())
+			log.Debugln("[Smart] Exit probe [%s] node [%s] -> [%s]", w.name, node, describeExit(result.Region, result.ASN))
+			w.storeExitState(node, w.Info(node))
+			for _, target := range w.Release(node) {
+				log.Debugln("[Smart] Exit refusal released [%s] target [%s] node [%s]", w.name, target, node)
+				w.confirm(target, node)
+			}
+			for _, target := range w.ReleaseSuccess(node) {
+				log.Debugln("[Smart] Exit control released [%s] target [%s] node [%s]", w.name, target, node)
+				w.NoteSuccess(target, node)
+			}
+		})
 	}()
 }
 
@@ -886,11 +900,11 @@ func (w *ExitWatcher) MaybeProbeTarget(parent context.Context, proxy C.Proxy, ta
 	if !ok {
 		return
 	}
-	w.startTargetProbe(parent, prober, target, node, host)
+	w.startTargetProbe(parent, proxy, prober, target, node, host)
 }
 
-func (w *ExitWatcher) startTargetProbe(parent context.Context, prober TargetExitProber, target, node, host string) {
-	key := targetNodeKey{target, node}
+func (w *ExitWatcher) startTargetProbe(parent context.Context, proxy C.Proxy, prober TargetExitProber, target, node, host string) {
+	key := exitProbeKey{target, proxy}
 	if _, loaded := w.targetInflight.LoadOrStore(key, struct{}{}); loaded {
 		return
 	}
@@ -912,20 +926,22 @@ func (w *ExitWatcher) startTargetProbe(parent context.Context, prober TargetExit
 
 		wantASN := w.wantASN != nil && w.wantASN()
 		result, err := prober.TargetExitProbe(ctx, host, wantASN)
-		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
-				return
+		w.applyFeedback(proxy, func() {
+			if err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+					return
+				}
+				w.NoteTargetFailure(target, node, time.Now())
+				if IsTraceUnanswerable(err) {
+					w.NoteTargetUnanswerable(target, node, time.Now())
+				}
+				log.Debugln("[Smart] Target exit probe [%s] target [%s] node [%s] failed: %s", w.name, target, node, err.Error())
+			} else {
+				w.StoreTarget(target, node, ExitInfo{Region: result.Region, ASN: result.ASN, Key: result.Key}, time.Now())
+				log.Debugln("[Smart] Target exit probe [%s] target [%s] node [%s] -> [%s]", w.name, target, node, describeExit(result.Region, result.ASN))
 			}
-			w.NoteTargetFailure(target, node, time.Now())
-			if IsTraceUnanswerable(err) {
-				w.NoteTargetUnanswerable(target, node, time.Now())
-			}
-			log.Debugln("[Smart] Target exit probe [%s] target [%s] node [%s] failed: %s", w.name, target, node, err.Error())
-		} else {
-			w.StoreTarget(target, node, ExitInfo{Region: result.Region, ASN: result.ASN, Key: result.Key}, time.Now())
-			log.Debugln("[Smart] Target exit probe [%s] target [%s] node [%s] -> [%s]", w.name, target, node, describeExit(result.Region, result.ASN))
-		}
-		w.replayHeld(node)
+			w.replayHeld(node)
+		})
 	}()
 }
 
