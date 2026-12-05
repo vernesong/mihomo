@@ -287,7 +287,7 @@ func TestSmartConnectionLifecycleNeighborPortFailure(t *testing.T) {
 	requireLifecycleTCP(t, tracker, 'A', 1)
 
 	failed := lifecycleDestination(a.failPort)
-	group.selectProxies(failed, group.GetProxies(false))
+	group.selectProxies(failed, false)
 	require.Equal(t, tracker.Info().Metadata.SmartTarget, failed.SmartTarget)
 	require.Equal(t, tracker.Info().Metadata.Host, failed.Host)
 	require.NotEqual(t, tracker.Info().Metadata.DstPort, failed.DstPort)
@@ -315,10 +315,11 @@ func TestSmartConnectionLifecycleHTTPProbeKeepsTCP(t *testing.T) {
 	failed := lifecycleDestination(443)
 	failed.Host = "limited.example.org"
 	failed.Type = C.HTTP
-	group.selectProxies(failed, group.GetProxies(false))
+	group.selectProxies(failed, false)
 	group.store.UpdateHostStatus(group.Name(), group.configName, failed.SmartTarget, failed, a.Name(),
 		group.maxFailedTimes, int(group.hostFailLimit.Load()), true, true, blockCodeAnswer, 5*time.Minute)
-	require.True(t, group.ruleExcluded(failed.SmartTarget, a.Name()), "probe must reach the rule-excluded branch")
+	excluded, _ := group.store.GetHostStatus(group.Name(), group.configName, failed.SmartTarget, int(group.hostFailLimit.Load()))
+	require.Contains(t, excluded, a.Name(), "probe must start with an exclusion for the shared rule")
 
 	arrived, release := make(chan struct{}), make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -387,7 +388,7 @@ func TestSmartConnectionLifecyclePreferASNRekeyKeepsTCP(t *testing.T) {
 	next := lifecycleDestination(first.DstPort)
 	next.SmartTarget = ""
 	next.DstIPASN = "unknown"
-	group.selectProxies(next, group.GetProxies(false))
+	group.selectProxies(next, false)
 	require.Equal(t, first.WildcardTarget, next.SmartTarget)
 	require.Equal(t, "64496", tracker.Info().Metadata.SmartTarget)
 	assertLifecycleTCPContinues(t, tracker, id, 'A', 2)

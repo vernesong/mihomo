@@ -39,6 +39,7 @@ type GroupBase struct {
 	getProxiesMutex  sync.Mutex
 	providerVersions []uint32
 	providerProxies  []C.Proxy
+	membership       uint64
 }
 
 type GroupBaseOption struct {
@@ -120,23 +121,45 @@ func (gb *GroupBase) Touch() {
 }
 
 func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
-	providerVersions := make([]uint32, len(gb.providers))
-	for i, pd := range gb.providers {
-		if touch { // touch first
-			pd.Touch()
-		}
-		providerVersions[i] = pd.Version()
+	proxies, _ := gb.proxySnapshot(touch)
+	return proxies
+}
+
+func (gb *GroupBase) proxySnapshot(touch bool) ([]C.Proxy, uint64) {
+	if touch {
+		gb.Touch()
 	}
 
-	// thread safe
 	gb.getProxiesMutex.Lock()
 	defer gb.getProxiesMutex.Unlock()
 
-	// return the cached proxies if version not changed
-	if slices.Equal(providerVersions, gb.providerVersions) {
-		return gb.providerProxies
-	}
+	versions := make([]uint32, len(gb.providers))
+	for {
+		for i, pd := range gb.providers {
+			versions[i] = pd.Version()
+		}
+		if gb.membership != 0 && slices.Equal(versions, gb.providerVersions) {
+			return gb.providerProxies, gb.membership
+		}
 
+		proxies := gb.collectProxies()
+		consistent := true
+		for i, pd := range gb.providers {
+			if pd.Version() != versions[i] {
+				consistent = false
+				break
+			}
+		}
+		if consistent {
+			gb.providerVersions = versions
+			gb.providerProxies = proxies
+			gb.membership++
+			return proxies, gb.membership
+		}
+	}
+}
+
+func (gb *GroupBase) collectProxies() []C.Proxy {
 	var proxies []C.Proxy
 	if len(gb.filterRegs) == 0 {
 		for _, pd := range gb.providers {
@@ -226,10 +249,6 @@ func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
 	if len(proxies) == 0 {
 		return []C.Proxy{gb.EmptyFallback()}
 	}
-
-	// only cache when proxies not empty
-	gb.providerVersions = providerVersions
-	gb.providerProxies = proxies
 
 	return proxies
 }

@@ -1,0 +1,179 @@
+package outboundgroup
+
+import (
+	"strings"
+	"time"
+
+	"github.com/metacubex/mihomo/component/smart"
+	C "github.com/metacubex/mihomo/constant"
+)
+
+type smartManualSelection struct {
+	name  string
+	epoch uint64
+}
+
+type smartDialPlan struct {
+	proxies    []C.Proxy
+	members    []C.Proxy
+	generation smart.PinGeneration
+	pin        smart.PinAttempt
+	pinned     bool
+	keepPin    bool
+	refresh    bool
+}
+
+func (p smartDialPlan) pinnedProxy() C.Proxy {
+	if p.pin.Winner == 0 || p.pin.Winner > uint32(len(p.members)) {
+		return nil
+	}
+	return p.members[p.pin.Winner-1]
+}
+
+func (p smartDialPlan) memberID(proxy C.Proxy) uint32 {
+	for i, member := range p.members {
+		if member == proxy {
+			return uint32(i + 1)
+		}
+	}
+	return 0
+}
+
+func (s *Smart) pinInstance() uint64 {
+	instance := s.pinID.Load()
+	if instance == 0 {
+		s.pinID.CompareAndSwap(0, smartPinInstances.Add(1))
+		instance = s.pinID.Load()
+	}
+	return instance
+}
+
+func (s *Smart) selectProxies(metadata *C.Metadata, touch bool) smartDialPlan {
+	return s.planProxies(metadata, touch, true)
+}
+
+func (s *Smart) planProxies(metadata *C.Metadata, touch, reserve bool) smartDialPlan {
+	var order uint64
+	if reserve {
+		order = s.pinOrder.Add(1)
+	}
+	if metadata.SmartRuleTarget == "" && smart.IsRuleTarget(metadata.SmartTarget) {
+		metadata.SmartRuleTarget = metadata.SmartTarget
+	}
+	s.classifyTarget(metadata)
+
+	members, membership := s.proxySnapshot(touch)
+	policy := s.manualSelection.Load()
+	plan := smartDialPlan{
+		members: members,
+		generation: smart.PinGeneration{
+			Policy: policy.epoch, Membership: membership, Target: metadata.SmartTarget,
+		},
+	}
+	if policy.name != "" {
+		for _, proxy := range members {
+			if proxy.Name() == policy.name {
+				plan.proxies = []C.Proxy{proxy}
+				plan.pinned = true
+				return plan
+			}
+		}
+	}
+	isUDP := metadata.NetWork == C.UDP
+	destination := metadata.Pure()
+	key := smart.PinKey{
+		Instance: s.pinInstance(), Config: s.configName, Group: s.Name(),
+		Rule: metadata.SmartRuleTarget, Network: metadata.NetWork, Host: strings.TrimSuffix(strings.ToLower(destination.Host), "."),
+		Port: destination.DstPort,
+	}
+	if key.Host == "" {
+		key.Address = destination.DstIP.Unmap()
+	}
+	cache := s.store.Pins()
+	if !s.pinClosed.Load() {
+		now := time.Now()
+		if reserve {
+			plan.pin = cache.Begin(key, plan.generation, order, now)
+		} else {
+			plan.pin = cache.Peek(key, plan.generation, now)
+		}
+	}
+
+	var names []string
+	var weights []float64
+	if winner := plan.pinnedProxy(); winner != nil && (!isUDP || winner.SupportUDP()) {
+		plan.pinned = true
+		names = []string{winner.Name()}
+		if plan.pin.Expired {
+			if len(plan.pin.Candidates) != 0 {
+				names = plan.pin.Candidates
+				plan.refresh = true
+			} else if reserve && cache.StartRefresh(plan.pin) {
+				target := metadata.SmartTarget
+				go func(attempt smart.PinAttempt) {
+					ranked, _ := s.rankedProxies(target, isUDP)
+					cache.FinishRefresh(attempt, ranked)
+				}(plan.pin)
+			}
+		}
+	} else {
+		names, weights = s.rankedProxies(metadata.SmartTarget, isUDP)
+	}
+
+	proxies, softSkipped := s.filterProxies(metadata, metadata.WildcardTarget, names, weights, members, maxSelected, isUDP)
+	plan.proxies = proxies
+	plan.keepPin = plan.pinned && softSkipped
+	return plan
+}
+
+func (s *Smart) rankedProxies(target string, udp bool) ([]string, []float64) {
+	suffix := "|t"
+	if udp {
+		suffix = "|u"
+	}
+	result, _, _ := s.freshNodesGroup.Do(target+suffix, func() (nodeResult, error) {
+		if names, weights := s.store.GetPrefetchResult(s.Name(), s.configName, target, udp); len(names) != 0 {
+			return nodeResult{names, weights}, nil
+		}
+		if names, weights, err := s.store.GetBestProxyForTarget(s.Name(), s.configName, target, udp); err == nil && len(names) != 0 {
+			return nodeResult{names, weights}, nil
+		}
+		return nodeResult{}, nil
+	})
+	return result.names, result.weights
+}
+
+func (s *Smart) pinPlanCurrent(generation smart.PinGeneration) bool {
+	if s.pinClosed.Load() || generation.Policy != s.manualSelection.Load().epoch {
+		return false
+	}
+	_, current := s.proxySnapshot(false)
+	return generation.Membership == current
+}
+
+func (s *Smart) publishPin(pin smart.PinAttempt, generation smart.PinGeneration, member uint32, proxy C.Proxy, network C.NetWork) {
+	if member == 0 || !proxy.AliveForTestUrl(s.testUrl) || (network == C.UDP && !proxy.SupportUDP()) {
+		return
+	}
+	if s.pinPlanCurrent(generation) {
+		s.store.Pins().Publish(pin, member, time.Now())
+	}
+}
+
+func (s *Smart) invalidatePin(pin smart.PinAttempt, generation smart.PinGeneration) {
+	if pin.Winner != 0 && s.pinPlanCurrent(generation) {
+		s.store.Pins().Fail(pin, pin.Winner)
+	}
+}
+
+func (s *Smart) hasMember(proxy C.Proxy) bool {
+	if s.pinClosed.Load() {
+		return false
+	}
+	for _, current := range s.GetProxies(false) {
+		if current == proxy {
+			return true
+		}
+	}
+	return false
+}

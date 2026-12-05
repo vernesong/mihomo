@@ -1121,9 +1121,6 @@ func (w *ExitWatcher) NoteSuccess(target, node string) bool {
 	if w.wantASN != nil && w.wantASN() && asn != "" {
 		raise("asn", w.asns.NoteSuccess(target, asn, identity, now))
 	}
-	if raised {
-		w.dropUnwrapResult(target)
-	}
 	return raised
 }
 
@@ -1145,21 +1142,7 @@ func (w *ExitWatcher) confirm(target, node string) bool {
 	if w.wantASN != nil && w.wantASN() && asn != "" {
 		raise("asn", asn, w.asns.Note(target, asn, identity, now))
 	}
-	if raised {
-		w.dropUnwrapResult(target)
-	}
 	return raised
-}
-
-// A target pinned to a node of the suspected key would keep dialing that node, so the pin is
-// dropped and the next selection ranks the nodes again.
-func (w *ExitWatcher) dropUnwrapResult(target string) {
-	if w.store == nil {
-		return
-	}
-	w.store.DeleteUnwrapResult(w.name, w.config, target)
-	w.store.DeleteUnwrapResult(w.name, w.config, NetScopedTarget(target, true))
-	log.Debugln("[Smart] Exit suspect [%s] target [%s] unwrap pin cleared", w.name, target)
 }
 
 // identity tells the exit machines of two nodes apart, falling back to the node name.
