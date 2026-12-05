@@ -503,7 +503,6 @@ func (s *Smart) dropUnwrapPins(target string) {
 }
 
 func (s *Smart) adoptUnwrapWinner(metadata *C.Metadata, p C.Proxy) {
-	target := metadata.SmartTarget
 	key := s.unwrapKey(metadata)
 	existing, _ := s.store.GetUnwrapResult(s.Name(), s.configName, key)
 
@@ -515,7 +514,6 @@ func (s *Smart) adoptUnwrapWinner(metadata *C.Metadata, p C.Proxy) {
 		s.store.DeleteUnwrapResult(s.Name(), s.configName, key)
 		s.store.StoreUnwrapResult(s.Name(), s.configName, key, []C.Proxy{p})
 	}
-	s.closeSameConnection(metadata, p.Name(), target, false)
 }
 
 func (s *Smart) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
@@ -926,7 +924,7 @@ func (s *Smart) selectProxies(metadata *C.Metadata, proxies []C.Proxy) ([]C.Prox
 		site := ""
 		if needsASNKey && metadata.Host != "" {
 			if asnNumber == "" || smart.SharedASNs[asnNumber] {
-				s.recordSiteKey(metadata, wildcardTarget)
+				s.recordSiteKey(wildcardTarget)
 			} else if _, recorded := s.siteKeyCache.Load(wildcardTarget); recorded {
 				site = wildcardTarget
 			}
@@ -1168,9 +1166,8 @@ func (s *Smart) getASNCode(metadata *C.Metadata) string {
 	return metadata.DstIPASN
 }
 
-// recordSiteKey marks a site as keyed by itself; the first mark also closes the site
-// connections that still key by a network, so the service converges on one exit.
-func (s *Smart) recordSiteKey(metadata *C.Metadata, site string) {
+// recordSiteKey marks a site as keyed by itself for subsequent selections.
+func (s *Smart) recordSiteKey(site string) {
 	if site == "" {
 		return
 	}
@@ -1180,29 +1177,7 @@ func (s *Smart) recordSiteKey(metadata *C.Metadata, site string) {
 	if s.siteKeyCache.Size() >= siteKeyCacheLimit {
 		return
 	}
-	if _, recorded := s.siteKeyCache.LoadOrStore(site, true); recorded {
-		return
-	}
-
-	statistic.DefaultManager.Range(func(tracker statistic.Tracker) bool {
-		if tracker.ID() == metadata.UUID {
-			return true
-		}
-		info := tracker.Info()
-		if info == nil || info.Metadata == nil || info.Metadata.WildcardTarget != site {
-			return true
-		}
-		target := info.Metadata.SmartTarget
-		if target == site || target == "" || smart.IsRuleTarget(target) {
-			return true
-		}
-		if !lo.Contains(tracker.Chains(), s.Name()) {
-			return true
-		}
-		info.Metadata.SmartBlock = "degraded"
-		_ = tracker.Close()
-		return true
-	})
+	s.siteKeyCache.LoadOrStore(site, true)
 }
 
 func (s *Smart) needsASNKey(target, asn string) bool {
@@ -1626,16 +1601,12 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 	lock.Unlock()
 	locked = false
 
-	// loss needs a second strike; a stall is witnessed by the connection itself, and its
-	// record stays host scoped: it neither closes the target's connections nor drops the pin
+	// Loss needs a second strike to invalidate the pin. A stall stays host scoped.
 	needsConfirm := blockCode == blockCodeLoss || blockCode == blockCodeStalled
 	if failedBlock || (isDegraded && !needsConfirm) {
 		if failedBlock && blockCode == blockCodeLoss {
 			log.Debugln("[Smart] Connection Group: [%s] - Node: [%s] - Address: [%s] repeated strike confirmed, node excluded for the target",
 				s.Name(), proxyName, addressDisplay)
-		}
-		if !isUDP {
-			s.closeSameConnection(metadata, proxyName, target, true)
 		}
 		s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
 	}
@@ -2050,7 +2021,7 @@ func (s *Smart) markNodeFailure(metadata *C.Metadata, proxyName string, isDegrad
 
 	hostEvidence := blockCode == blockCodeAnswer || blockCode == blockCodeStalled
 	if (failedBlock || (isDegraded && !hostEvidence)) && target != "" && target != wildcardTarget {
-		// a target level block must also drive the caller's close and pin drop
+		// A target-level block must also invalidate the caller's pin.
 		if s.store.UpdateHostStatus(s.Name(), s.configName, target, metadata, proxyName, s.maxFailedTimes, int(s.hostFailLimit.Load()), isDegraded, checked, blockCode, ttl) {
 			failedBlock = true
 		}
@@ -2065,30 +2036,6 @@ func (s *Smart) ruleExcluded(target, node string) bool {
 	}
 	failNodes, _ := s.store.GetHostStatus(s.Name(), s.configName, target, int(s.hostFailLimit.Load()))
 	return failNodes[node] != 0
-}
-
-// closeSameConnection closes the other connections of the target so it keeps a single exit:
-// force drops them all because the node was dropped, otherwise only the ones on another node.
-func (s *Smart) closeSameConnection(metadata *C.Metadata, proxyName, target string, force bool) {
-	statistic.DefaultManager.RangeSmartTarget(target, func(id string) bool {
-		if id == metadata.UUID {
-			return true
-		}
-		tracker := statistic.DefaultManager.Get(id)
-		if tracker == nil {
-			return true
-		}
-		if !lo.Contains(tracker.Chains(), s.Name()) {
-			return true
-		}
-		if force {
-			tracker.Info().Metadata.SmartBlock = "degraded"
-			_ = tracker.Close()
-		} else if proxyName != "" && !lo.Contains(tracker.Chains(), proxyName) {
-			_ = tracker.Close()
-		}
-		return true
-	})
 }
 
 // applyNodeAnswer lands one probe answer: reachable clears the host failure and the node's
@@ -2266,7 +2213,6 @@ func (s *Smart) probeAfterClose(metadata *C.Metadata, proxy C.Proxy, eligible bo
 		s.probeThrottle.NoteFailure(clone.WildcardTarget, nodeName, time.Now())
 		s.applyNodeAnswer(proxy, clone, clone.WildcardTarget, nodeName, verdict)
 		if s.ruleExcluded(clone.SmartTarget, nodeName) {
-			s.closeSameConnection(clone, nodeName, clone.SmartTarget, true)
 			s.dropUnwrapPins(clone.SmartTarget)
 		}
 		log.Debugln("[Smart] Probe Group: [%s] - Node: [%s] - Host: [%s] avoided for [%s]: [%s]", s.Name(), nodeName, clone.Host, verdict.TTL, verdict.Reason)
