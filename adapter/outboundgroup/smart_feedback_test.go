@@ -28,12 +28,21 @@ func TestSmartExitPinReturnsToWeightedRank(t *testing.T) {
 			c.delay.Store(100)
 			group := newLifecycleSmart(t, a, b, c)
 			destination := lifecycleDestination(8443)
+			b.available.Store(false)
+			c.available.Store(false)
+			require.NoError(t, group.store.BatchSave([]smart.StoreOperation{{
+				Type: smart.OpSavePrefetch, Group: group.Name(), Config: group.configName, Target: lifecycleRule,
+				Data: []byte(`{"tcp":{"nodes":["C","B","A"],"weights":[1,0.5,0.4]}}`),
+			}}))
 			old := dialLifecycleTCP(t, group, destination, "A")
+			b.available.Store(true)
+			c.available.Store(true)
 			id := old.ID()
 			requireLifecycleTCP(t, old, 'A', 1)
 			storeExitEvidenceLabels(group, destination.WildcardTarget)
-			group.store.StorePrefetchResult(group.Name(), group.configName, destination.SmartTarget, false, []string{"C", "B", "A"}, []float64{1, 0.5, 0.1})
-			group.store.FlushQueue(true)
+			names, weights := group.rankedProxies(destination.SmartTarget, false)
+			require.Equal(t, []string{"C", "B", "A"}, names)
+			require.Equal(t, []float64{1, 0.5, 0.4}, weights)
 			oldPlan := group.selectProxies(lifecycleDestination(8443), false)
 			require.Same(t, a, oldPlan.pinnedProxy())
 
@@ -63,6 +72,30 @@ func TestSmartExitPinReturnsToWeightedRank(t *testing.T) {
 			assertLifecycleTCPContinues(t, old, id, 'A', 3)
 		})
 	}
+}
+
+func TestSmartExitPinHalfOpenFallbackAndRecovery(t *testing.T) {
+	a := newPinTestProxy('A')
+	group := newLifecycleSmart(t, a)
+	destination := lifecycleDestination(8443)
+	old := dialLifecycleTCP(t, group, destination, "A")
+	id := old.ID()
+	requireLifecycleTCP(t, old, 'A', 1)
+	target := destination.WildcardTarget
+	storeExitEvidenceLabels(group, target)
+	require.False(t, group.exitWatch.Note(target, "A"))
+	require.False(t, group.exitWatch.Note(target, "witness"))
+	require.True(t, group.exitWatch.NoteSuccess(target, "B"))
+
+	expectPinTCPRoute(t, group, 8443, 'A')
+	require.Nil(t, group.selectProxies(lifecycleDestination(8443), false).pinnedProxy())
+	require.False(t, group.exitWatch.AllowFallback(target, "witness", time.Now(), smart.ProbeTimeout))
+	assertLifecycleTCPContinues(t, old, id, 'A', 2)
+
+	group.exitWatch.Clear(target, "A")
+	expectPinTCPRoute(t, group, 8443, 'A')
+	require.Same(t, a, group.selectProxies(lifecycleDestination(8443), false).pinnedProxy())
+	assertLifecycleTCPContinues(t, old, id, 'A', 3)
 }
 
 type smartFeedbackProxy struct {

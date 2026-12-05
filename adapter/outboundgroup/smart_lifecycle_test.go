@@ -6,8 +6,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -23,6 +24,7 @@ import (
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/tunnel/statistic"
 
+	"github.com/metacubex/bbolt"
 	"github.com/metacubex/http"
 	"github.com/metacubex/http/httptest"
 	"github.com/stretchr/testify/assert"
@@ -36,10 +38,28 @@ const (
 
 var (
 	lifecycleGroupID   atomic.Uint64
-	lifecycleStoreOnce sync.Once
 	lifecycleStore     *smart.Store
 	lifecycleDialError = errors.New("scripted outbound connection refusal")
 )
+
+func TestMain(m *testing.M) {
+	os.Exit(runLifecycleTests(m))
+}
+
+func runLifecycleTests(m *testing.M) int {
+	dir, err := os.MkdirTemp("", "mihomo-smart-test-")
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(dir)
+	db, err := bbolt.Open(filepath.Join(dir, "smart.db"), 0600, nil)
+	if err != nil {
+		panic(err)
+	}
+	defer db.Close()
+	lifecycleStore = smart.NewStore(db)
+	return m.Run()
+}
 
 type lifecycleProxy struct {
 	C.Proxy
@@ -121,15 +141,14 @@ func (p *lifecycleProxy) ListenPacketContext(context.Context, *C.Metadata) (C.Pa
 
 func newLifecycleSmart(t *testing.T, proxies ...C.Proxy) *Smart {
 	t.Helper()
-	// Store caches are process-wide. Use one in-memory store and a unique
+	// Store caches are process-wide. Use one store and a unique
 	// group for each test, including repeated runs in the same process.
-	lifecycleStoreOnce.Do(func() { lifecycleStore = smart.NewStore(nil) })
 	check := provider.NewHealthCheck(proxies, "", 0, 0, false, nil)
 	members, err := provider.NewCompatibleProvider(t.Name(), proxies, check)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = members.Close() })
 
-	name := fmt.Sprintf("%s-%d", t.Name(), lifecycleGroupID.Add(1))
+	name := fmt.Sprintf("%s-%d", strings.ReplaceAll(t.Name(), "/", "-"), lifecycleGroupID.Add(1))
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	group := &Smart{

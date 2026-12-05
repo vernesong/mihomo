@@ -121,6 +121,8 @@ func (c *PinCache) current(attempt PinAttempt) *pinCell {
 	return cell
 }
 
+// Publish accepts the first successful result for a revision. Begin order
+// arbitrates target bindings and does not give a later dial publication priority.
 func (c *PinCache) Publish(attempt PinAttempt, winner uint32, now time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -135,6 +137,24 @@ func (c *PinCache) Publish(attempt PinAttempt, winner uint32, now time.Time) boo
 	cell.candidates = nil
 	cell.refreshing = false
 	return true
+}
+
+// Reconsider revokes the observed winner and its outstanding refreshes/results
+// while keeping the key and generation reserved for a new selection.
+func (c *PinCache) Reconsider(attempt PinAttempt, now time.Time) (PinAttempt, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	cell := c.current(attempt)
+	if cell == nil || attempt.Winner == 0 {
+		return PinAttempt{}, false
+	}
+	cell.revision++
+	cell.winner = 0
+	cell.expires = time.Time{}
+	cell.candidates = nil
+	cell.refreshing = false
+	return pinAttempt(attempt.key, cell, now), true
 }
 
 func (c *PinCache) Fail(attempt PinAttempt, failed uint32) bool {

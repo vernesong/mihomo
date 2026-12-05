@@ -90,8 +90,8 @@ func (s *Smart) planProxies(metadata *C.Metadata, touch, reserve bool) smartDial
 		key.Address = destination.DstIP.Unmap()
 	}
 	cache := s.store.Pins()
+	now := time.Now()
 	if !s.pinClosed.Load() {
-		now := time.Now()
 		if reserve {
 			plan.pin = cache.Begin(key, plan.generation, order, now)
 		} else {
@@ -101,7 +101,25 @@ func (s *Smart) planProxies(metadata *C.Metadata, touch, reserve bool) smartDial
 
 	var names []string
 	var weights []float64
-	if winner := plan.pinnedProxy(); winner != nil && (!isUDP || winner.SupportUDP()) {
+	winner := plan.pinnedProxy()
+	// Decide from the winner's current exit state. Confirmation can come from
+	// another node's control answer or from deferred exit evidence being replayed.
+	for winner != nil && s.exitWatch.Defer(metadata.WildcardTarget, winner.Name(), now, smart.ProbeTimeout) {
+		if !reserve {
+			winner = nil
+			break
+		}
+		if attempt, ok := cache.Reconsider(plan.pin, now); ok {
+			plan.pin = attempt
+			winner = nil
+			break
+		}
+		// A dial or another reconsideration changed this revision. Judge its
+		// current winner independently before changing anything else.
+		plan.pin = cache.Begin(key, plan.generation, order, now)
+		winner = plan.pinnedProxy()
+	}
+	if winner != nil && (!isUDP || winner.SupportUDP()) {
 		plan.pinned = true
 		names = []string{winner.Name()}
 		if plan.pin.Expired {
@@ -151,11 +169,13 @@ func (s *Smart) pinPlanCurrent(generation smart.PinGeneration) bool {
 	return generation.Membership == current
 }
 
-func (s *Smart) publishPin(pin smart.PinAttempt, generation smart.PinGeneration, member uint32, proxy C.Proxy, network C.NetWork) {
+func (s *Smart) publishPin(pin smart.PinAttempt, generation smart.PinGeneration, member uint32, proxy C.Proxy, network C.NetWork, wildcardTarget string) {
 	if member == 0 || !proxy.AliveForTestUrl(s.testUrl) || (network == C.UDP && !proxy.SupportUDP()) {
 		return
 	}
-	if s.pinPlanCurrent(generation) {
+	// A half-open dial may carry traffic. Its transport success does not prove
+	// the exit recovered, and an older dial may finish after confirmation.
+	if s.pinPlanCurrent(generation) && !s.exitWatch.Suspected(wildcardTarget, proxy.Name()) {
 		s.store.Pins().Publish(pin, member, time.Now())
 	}
 }

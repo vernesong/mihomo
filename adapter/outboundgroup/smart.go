@@ -286,6 +286,7 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 
 		member := plan.memberID(p)
 		pin, generation := plan.pin, plan.generation
+		wildcardTarget := metadata.WildcardTarget
 		publish := !plan.keepPin && (winner != p || plan.refresh)
 		fail := winner != nil && p == winner
 		var handshake func(error)
@@ -298,11 +299,11 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 						s.invalidatePin(pin, generation)
 					}
 				} else if publish {
-					s.publishPin(pin, generation, member, p, C.TCP)
+					s.publishPin(pin, generation, member, p, C.TCP, wildcardTarget)
 				}
 			}
 		} else if publish {
-			s.publishPin(pin, generation, member, p, C.TCP)
+			s.publishPin(pin, generation, member, p, C.TCP, wildcardTarget)
 		}
 		s.onDialSuccess()
 		return s.wrapConnWithMetric(c, p, metadata, connectTime, handshake), nil
@@ -358,7 +359,7 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 			}
 
 			if !plan.keepPin && (winner != proxy || plan.refresh) {
-				s.publishPin(plan.pin, plan.generation, plan.memberID(proxy), proxy, C.UDP)
+				s.publishPin(plan.pin, plan.generation, plan.memberID(proxy), proxy, C.UDP, metadata.WildcardTarget)
 			}
 			s.onDialSuccess()
 			return s.WrapPacketConnWithMetric(pc, proxy, metadata, connectTime), nil
