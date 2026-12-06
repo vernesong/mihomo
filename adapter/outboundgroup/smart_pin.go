@@ -102,6 +102,7 @@ func (s *Smart) planProxies(metadata *C.Metadata, touch, reserve bool) smartDial
 
 	var names []string
 	var weights []float64
+	var pinned C.Proxy
 	winner := plan.pinnedProxy()
 	// Decide from the winner's current exit state. Confirmation can come from
 	// another node's control answer or from deferred exit evidence being replayed.
@@ -122,9 +123,10 @@ func (s *Smart) planProxies(metadata *C.Metadata, touch, reserve bool) smartDial
 	}
 	if winner != nil && (!isUDP || winner.SupportUDP()) {
 		plan.pinned = true
-		names = []string{winner.Name()}
+		pinned = winner
 		if plan.pin.Expired {
 			if len(plan.pin.Candidates) != 0 {
+				pinned = nil
 				names = plan.pin.Candidates
 				plan.refresh = true
 			} else if reserve && cache.StartRefresh(plan.pin) {
@@ -139,7 +141,7 @@ func (s *Smart) planProxies(metadata *C.Metadata, touch, reserve bool) smartDial
 		names, weights = s.rankedProxies(metadata.SmartTarget, isUDP)
 	}
 
-	proxies, softSkipped := s.filterProxies(metadata, metadata.WildcardTarget, names, weights, members, maxSelected, isUDP)
+	proxies, softSkipped := s.filterProxies(metadata, metadata.WildcardTarget, pinned, names, weights, members, maxSelected, isUDP)
 	plan.proxies = proxies
 	plan.keepPin = plan.pinned && softSkipped
 	return plan

@@ -701,24 +701,28 @@ func (s *Smart) Proxies() []C.Proxy {
 	return s.GetProxies(false)
 }
 
-func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names []string, weights []float64, all []C.Proxy, minCount int, isUDP bool) ([]C.Proxy, bool) {
+func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, pinned C.Proxy, names []string, weights []float64, all []C.Proxy, minCount int, isUDP bool) ([]C.Proxy, bool) {
 	blockedNodes := s.store.GetBlockedNodes(s.Name(), s.configName)
 	lookupTarget, extraTargets := failLookupTargets(metadata, isUDP)
 	wtFailNodes, wtBlocked := s.store.GetHostStatus(s.Name(), s.configName, lookupTarget, int(s.hostFailLimit.Load()), extraTargets...)
 	now := time.Now()
 	s.exitWatch.Backfill(s.ctx, wildcardTarget, all)
 
-	nameIndex := make(map[string]int, len(names))
-	for i, name := range names {
-		nameIndex[name] = i
-	}
-
-	var proxiesByName []C.Proxy
-	if len(names) > 0 {
-		proxiesByName = make([]C.Proxy, len(names))
+	var nameIndex map[string]int
+	var candidates []C.Proxy
+	if pinned != nil {
+		// A pin identifies a member of the current snapshot, even when another
+		// provider contributes an outbound with the same name.
+		candidates = []C.Proxy{pinned}
+	} else if len(names) > 0 {
+		nameIndex = make(map[string]int, len(names))
+		for i, name := range names {
+			nameIndex[name] = i
+		}
+		candidates = make([]C.Proxy, len(names))
 		for _, p := range all {
 			if idx, ok := nameIndex[p.Name()]; ok {
-				proxiesByName[idx] = p
+				candidates[idx] = p
 			}
 		}
 	}
@@ -726,9 +730,12 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 	selected := make([]C.Proxy, 0, minCount+1)
 	softSkipped := false
 
-	for i, name := range names {
-		proxy := proxiesByName[i]
-		if proxy == nil || blockedNodes[name] || !proxy.AliveForTestUrl(s.testUrl) || (isUDP && !proxy.SupportUDP()) {
+	for i, proxy := range candidates {
+		if proxy == nil {
+			continue
+		}
+		name := proxy.Name()
+		if blockedNodes[name] || !proxy.AliveForTestUrl(s.testUrl) || (isUDP && !proxy.SupportUDP()) {
 			continue
 		}
 		w := 0.0
@@ -820,6 +827,9 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 
 	filtered := make([]keyedProxy, 0, len(all))
 	for _, kp := range ranked {
+		if kp.proxy == pinned {
+			continue
+		}
 		name := kp.proxy.Name()
 		if _, isCandidate := nameIndex[name]; isCandidate {
 			continue
