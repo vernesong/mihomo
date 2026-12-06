@@ -116,7 +116,7 @@ type (
 
 	probeNodeKey struct {
 		target string
-		node   string
+		node   any
 	}
 
 	probeWindow struct {
@@ -319,11 +319,11 @@ func (t *ProbeThrottle) ensureMaps() {
 	}
 }
 
-func (t *ProbeThrottle) nodeState(target, node string) *probeNodeState {
+func (t *ProbeThrottle) nodeState(target string, node any) *probeNodeState {
 	return t.nodes[probeNodeKey{target: target, node: node}]
 }
 
-func (t *ProbeThrottle) ensureNodeState(target, node string, now time.Time) *probeNodeState {
+func (t *ProbeThrottle) ensureNodeState(target string, node any, now time.Time) *probeNodeState {
 	key := probeNodeKey{target: target, node: node}
 	state := t.nodes[key]
 	if state == nil {
@@ -333,7 +333,7 @@ func (t *ProbeThrottle) ensureNodeState(target, node string, now time.Time) *pro
 	return state
 }
 
-func (t *ProbeThrottle) AllowNode(target, node string, now time.Time) bool {
+func (t *ProbeThrottle) AllowNode(target string, node any, now time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -471,7 +471,7 @@ func (t *hostBackoff) pruneLocked(nowNano int64) {
 	}
 }
 
-func (t *ProbeThrottle) NoteFailure(target, node string, now time.Time) {
+func (t *ProbeThrottle) NoteFailure(target string, node any, now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -486,7 +486,7 @@ func (t *ProbeThrottle) NoteFailure(target, node string, now time.Time) {
 	state.lastFailure = now
 }
 
-func (t *ProbeThrottle) MarkPending(target, node string, now time.Time) {
+func (t *ProbeThrottle) MarkPending(target string, node any, now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -497,7 +497,7 @@ func (t *ProbeThrottle) MarkPending(target, node string, now time.Time) {
 	state.unprovenSince = time.Time{}
 }
 
-func (t *ProbeThrottle) ClearPending(target, node string) {
+func (t *ProbeThrottle) ClearPending(target string, node any) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -506,7 +506,7 @@ func (t *ProbeThrottle) ClearPending(target, node string) {
 	}
 }
 
-func (t *ProbeThrottle) PendingFor(target, node string, now time.Time) time.Duration {
+func (t *ProbeThrottle) PendingFor(target string, node any, now time.Time) time.Duration {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -517,7 +517,7 @@ func (t *ProbeThrottle) PendingFor(target, node string, now time.Time) time.Dura
 	return now.Sub(state.pendingSince)
 }
 
-func (t *ProbeThrottle) MarkUnproven(target, node string, now time.Time) {
+func (t *ProbeThrottle) MarkUnproven(target string, node any, now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -526,7 +526,7 @@ func (t *ProbeThrottle) MarkUnproven(target, node string, now time.Time) {
 	t.ensureNodeState(target, node, now).unprovenSince = now
 }
 
-func (t *ProbeThrottle) ClearUnproven(target, node string) {
+func (t *ProbeThrottle) ClearUnproven(target string, node any) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -535,7 +535,7 @@ func (t *ProbeThrottle) ClearUnproven(target, node string) {
 	}
 }
 
-func (t *ProbeThrottle) Unproven(target, node string) bool {
+func (t *ProbeThrottle) Unproven(target string, node any) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
