@@ -233,6 +233,18 @@ func (c *LruCache[K, V]) Delete(key K) {
 	c.delete(key)
 }
 
+// RemoveIf removes entries with matching keys. The predicate runs under the cache lock.
+func (c *LruCache[K, V]) RemoveIf(matches func(K) bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	for key, element := range c.cache {
+		if matches(key) {
+			c.deleteElement(element)
+		}
+	}
+}
+
 func (c *LruCache[K, V]) delete(key K) {
 	if le, ok := c.cache[key]; ok {
 		c.deleteElement(le)
