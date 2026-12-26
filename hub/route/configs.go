@@ -373,6 +373,13 @@ func patchConfigs(w http.ResponseWriter, r *http.Request) {
 
 	ports := listener.GetPorts()
 
+	listener.CloseMovedPorts(listener.Ports{
+		Port:       pointerOrDefault(general.Port, ports.Port),
+		SocksPort:  pointerOrDefault(general.SocksPort, ports.SocksPort),
+		RedirPort:  pointerOrDefault(general.RedirPort, ports.RedirPort),
+		TProxyPort: pointerOrDefault(general.TProxyPort, ports.TProxyPort),
+		MixedPort:  pointerOrDefault(general.MixedPort, ports.MixedPort),
+	})
 	listener.ReCreateHTTP(pointerOrDefault(general.Port, ports.Port), tunnel.Tunnel)
 	listener.ReCreateSocks(pointerOrDefault(general.SocksPort, ports.SocksPort), tunnel.Tunnel)
 	listener.ReCreateRedir(pointerOrDefault(general.RedirPort, ports.RedirPort), tunnel.Tunnel)

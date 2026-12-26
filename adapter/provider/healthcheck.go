@@ -62,7 +62,17 @@ func (hc *HealthCheck) process() {
 }
 
 func (hc *HealthCheck) setProxies(proxies []C.Proxy) {
+	hc.mu.Lock()
+	defer hc.mu.Unlock()
 	hc.proxies = proxies
+}
+
+// getProxies is needed because a provider update replaces the list while a
+// check may be running.
+func (hc *HealthCheck) getProxies() []C.Proxy {
+	hc.mu.Lock()
+	defer hc.mu.Unlock()
+	return hc.proxies
 }
 
 func (hc *HealthCheck) registerHealthCheckTask(url string, expectedStatus utils.IntRanges[uint16], filter string, interval uint) {
@@ -121,7 +131,7 @@ func (hc *HealthCheck) touch() {
 }
 
 func (hc *HealthCheck) check() {
-	if len(hc.proxies) == 0 {
+	if len(hc.getProxies()) == 0 {
 		return
 	}
 
@@ -168,7 +178,7 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
 		}
 	}
 
-	for _, proxy := range hc.proxies {
+	for _, proxy := range hc.getProxies() {
 		// skip proxies that do not require health check
 		if filterReg != nil {
 			if match, _ := filterReg.MatchString(proxy.Name()); !match {

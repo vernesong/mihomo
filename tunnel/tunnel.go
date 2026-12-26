@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
+	"github.com/metacubex/mihomo/common/contextutils"
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/loopback"
@@ -495,6 +496,7 @@ func handleUDPConn(packet C.PacketAdapter) {
 			oAddrPort := dialMetadata.AddrPort()
 			writeBackProxy := nat.NewWriteBackProxy(packet)
 
+			_ = pc.SetReadDeadline(time.Now().Add(udpTimeout))
 			go handleUDPToLocal(writeBackProxy, pc, sender, key, oAddrPort)
 			return pc, writeBackProxy, nil
 		}
@@ -510,6 +512,50 @@ func handleUDPConn(packet C.PacketAdapter) {
 		}()
 	}
 	sender.Send(packet) // nonblocking
+}
+
+type failedHandshakesKey struct{}
+
+// HandshakeFailures counts failed first writes for this inbound connection.
+// Chains run from the leaf outbound to the outermost group.
+func HandshakeFailures(ctx context.Context, group string) map[string]int {
+	chains, _ := ctx.Value(failedHandshakesKey{}).([]C.Chain)
+	var counts map[string]int
+	for _, chain := range chains {
+		for i := 1; i < len(chain); i++ {
+			if chain[i] == group {
+				if counts == nil {
+					counts = make(map[string]int)
+				}
+				counts[chain[i-1]]++
+				break
+			}
+		}
+	}
+	return counts
+}
+
+// A lazy transport may wait for its peer during the first write. Keep the
+// dial budget active until then, and detach it before handing off to Relay.
+func writeHandshake(ctx context.Context, conn net.Conn, payload []byte) error {
+	if err := ctx.Err(); err != nil {
+		_ = conn.Close()
+		return err
+	}
+	closed := make(chan struct{})
+	stop := contextutils.AfterFunc(ctx, func() {
+		_ = conn.Close()
+		close(closed)
+	})
+	_, err := conn.Write(payload)
+	if !stop() {
+		<-closed
+		return ctx.Err()
+	}
+	if err != nil {
+		_ = conn.Close()
+	}
+	return err
 }
 
 func handleTCPConn(connCtx C.ConnContext) {
@@ -583,10 +629,14 @@ func handleTCPConn(connCtx C.ConnContext) {
 
 	var peekBytes []byte
 	var peekLen int
+	var failedHandshakes []C.Chain
 
 	ctx, cancel := context.WithTimeout(context.Background(), C.DefaultTCPTimeout)
 	defer cancel()
 	remoteConn, err := retry(ctx, func(ctx context.Context) (remoteConn C.Conn, err error) {
+		if len(failedHandshakes) > 0 {
+			ctx = context.WithValue(ctx, failedHandshakesKey{}, failedHandshakes)
+		}
 		remoteConn, err = proxy.DialContext(ctx, dialMetadata)
 		if err != nil {
 			return
@@ -595,7 +645,6 @@ func handleTCPConn(connCtx C.ConnContext) {
 		if N.NeedHandshake(remoteConn) {
 			defer func() {
 				if err != nil {
-					_ = remoteConn.Close()
 					for _, chain := range remoteConn.Chains() {
 						if chain == "REJECT" {
 							err = nil
@@ -608,8 +657,9 @@ func handleTCPConn(connCtx C.ConnContext) {
 			peekMutex.Lock()
 			defer peekMutex.Unlock()
 			peekBytes, _ = conn.Peek(conn.Buffered())
-			_, err = remoteConn.Write(peekBytes)
+			err = writeHandshake(ctx, remoteConn, peekBytes)
 			if err != nil {
+				failedHandshakes = append(failedHandshakes, append(C.Chain(nil), remoteConn.Chains()...))
 				return
 			}
 			if peekLen = len(peekBytes); peekLen > 0 {
@@ -683,10 +733,13 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
 					continue
 				}
 
-				// set target for Smart gorup nodes selected
+				// Preserve the matched rule when Smart derives its effective target.
+				metadata.SmartTarget = ""
+				metadata.SmartRuleTarget = ""
 				if smartRuleType(rule.RuleType()) {
 					if rule.RuleType() != C.GEOIP || !countryCodeRegex.MatchString(rule.Payload()) {
 						metadata.SmartTarget = fmt.Sprintf("%s [%s]", rule.RuleType().String(), rule.Payload())
+						metadata.SmartRuleTarget = metadata.SmartTarget
 					}
 				}
 
@@ -709,10 +762,11 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
 					}
 				}
 
-				if ! smart {
+				if !smart {
 					metadata.SmartTarget = ""
+					metadata.SmartRuleTarget = ""
 				} else {
-					metadata.SmartBlock = "normal"
+					metadata.SetSmartBlock("normal")
 				}
 
 				if metadata.NetWork == C.UDP && !adapter.SupportUDP() {

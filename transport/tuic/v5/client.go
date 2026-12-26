@@ -289,6 +289,12 @@ func (t *clientImpl) DialContext(ctx context.Context, metadata *C.Metadata) (net
 		quicStream, err := quicConn.OpenStream()
 		if err != nil {
 			t.openStreams.Add(-1)
+			// The server may allow fewer streams than MaxOpenStreams or release
+			// them later than we do, let the pool open another connection.
+			var limitErr *quic.StreamLimitReachedError
+			if errors.As(err, &limitErr) {
+				err = types.TooManyOpenStreams
+			}
 			return nil, err
 		}
 		stream = types.NewQuicStreamConn(

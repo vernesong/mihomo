@@ -99,6 +99,9 @@ func (a *authChainA) Decode(dst, src *bytes.Buffer) error {
 		dst.ReadFrom(src)
 		return nil
 	}
+	if a.lastServerHash == nil || a.decrypter == nil { // answered before the first request
+		return errAuthChainLengthError
+	}
 	for src.Len() > 4 {
 		macKey := pool.Get(len(a.userKey) + 4)
 		defer pool.Put(macKey)
@@ -143,6 +146,9 @@ func (a *authChainA) Decode(dst, src *bytes.Buffer) error {
 		wantedData := src.Bytes()[pos : pos+dataLength]
 		a.decrypter.XORKeyStream(wantedData, wantedData)
 		if a.recvID == 1 {
+			if len(wantedData) < 2 {
+				return errAuthChainLengthError
+			}
 			dst.Write(wantedData[2:])
 		} else {
 			dst.Write(wantedData)
@@ -180,6 +186,10 @@ func (a *authChainA) DecodePacket(b []byte) ([]byte, error) {
 	md5Data := tools.HmacMD5(a.Key, b[len(b)-8:len(b)-1])
 
 	randDataLength := udpGetRandLength(md5Data, &a.randomServer)
+	// The check above is a single byte, so a broken packet can pass it.
+	if len(b) < 8+randDataLength {
+		return nil, errAuthChainLengthError
+	}
 
 	key := core.Kdf(base64.StdEncoding.EncodeToString(a.userKey)+base64.StdEncoding.EncodeToString(md5Data), 16)
 	rc4Cipher, err := rc4.NewCipher(key)

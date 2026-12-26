@@ -82,3 +82,48 @@ func makeFilledChan() chan struct{} {
 	ch <- struct{}{}
 	return ch
 }
+
+// Register direct reads under the same lock as deadline changes. Otherwise
+// a deadline can be set after the read chose the direct path but before it
+// advertised itself, leaving the underlying read without a deadline.
+type readDeadline struct {
+	mu          sync.Mutex
+	timer       PipeDeadline
+	timed       bool
+	directReads int
+	native      bool
+}
+
+func (d *readDeadline) beginRead() (pipe bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.timed {
+		return true
+	}
+	d.directReads++
+	return false
+}
+
+func (d *readDeadline) endRead() {
+	d.mu.Lock()
+	d.directReads--
+	d.mu.Unlock()
+}
+
+func (d *readDeadline) set(t time.Time) (native bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.native || d.directReads > 0 {
+		d.native = true
+		return true
+	}
+	d.timed = !t.IsZero()
+	d.timer.Set(t)
+	return false
+}
+
+func (d *readDeadline) replaceable() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return !d.timed
+}

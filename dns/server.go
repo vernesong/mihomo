@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 
+	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/common/sockopt"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
@@ -20,9 +21,10 @@ var (
 )
 
 type Server struct {
-	service   resolver.Service
+	service   atomic.TypedValue[resolver.Service]
 	tcpServer *D.Server
 	udpServer *D.Server
+	failed    bool // couldn't listen, so the next reload has to try again
 }
 
 type serverHandler struct {
@@ -32,7 +34,7 @@ type serverHandler struct {
 
 // ServeDNS implement D.Handler ServeDNS
 func (s serverHandler) ServeDNS(w D.ResponseWriter, r *D.Msg) {
-	msg, err := s.service.ServeMsg(context.Background(), r)
+	msg, err := s.service.Load().ServeMsg(context.Background(), r)
 	if err != nil {
 		m := new(D.Msg)
 		m.SetRcode(r, D.RcodeServerFailure)
@@ -58,26 +60,28 @@ func (s *Server) TCPHandler() D.Handler {
 }
 
 func (s *Server) SetService(service resolver.Service) {
-	s.service = service
+	s.service.Store(service)
+}
+
+func (s *Server) close() {
+	// Shutdown refuses a server whose goroutine is still about to start, and
+	// leaves its socket open.
+	if s.tcpServer != nil && s.tcpServer.Shutdown() != nil {
+		_ = s.tcpServer.Listener.Close()
+	}
+	if s.udpServer != nil && s.udpServer.Shutdown() != nil {
+		_ = s.udpServer.PacketConn.Close()
+	}
 }
 
 func ReCreateServer(addr string, lc C.InboundListenConfig, service resolver.Service) {
-	if addr == address && service != nil {
+	if addr == address && service != nil && !server.failed {
 		server.SetService(service)
 		return
 	}
 
-	if server.tcpServer != nil {
-		_ = server.tcpServer.Shutdown()
-		server.tcpServer = nil
-	}
-
-	if server.udpServer != nil {
-		_ = server.udpServer.Shutdown()
-		server.udpServer = nil
-	}
-
-	server.service = nil
+	server.close()
+	server = &Server{}
 	address = ""
 
 	if addr == "" || lc == nil || service == nil {
@@ -97,34 +101,32 @@ func ReCreateServer(addr string, lc C.InboundListenConfig, service resolver.Serv
 	}
 
 	address = addr
-	server = &Server{service: service}
+	server = &Server{}
+	server.SetService(service)
 
-	go func() {
-		p, err := lc.ListenPacket(context.Background(), "udp", addr)
-		if err != nil {
-			log.Errorln("Start DNS server(UDP) error: %s", err.Error())
-			return
-		}
-
+	// Listen here and not in the goroutines, or a reload that comes before they
+	// did can't close what they open.
+	p, err := lc.ListenPacket(context.Background(), "udp", addr)
+	if err != nil {
+		log.Errorln("Start DNS server(UDP) error: %s", err.Error())
+		server.failed = true
+	} else {
 		if err := sockopt.UDPReuseaddr(p); err != nil {
 			log.Warnln("Failed to Reuse UDP Address: %s", err)
 		}
 
 		log.Infoln("DNS server(UDP) listening at: %s", p.LocalAddr().String())
 		server.udpServer = &D.Server{Addr: addr, PacketConn: p, Handler: server.UDPHandler()}
-		_ = server.udpServer.ActivateAndServe()
-	}()
+		go server.udpServer.ActivateAndServe()
+	}
 
-	go func() {
-		l, err := lc.Listen(context.Background(), "tcp", addr)
-		if err != nil {
-			log.Errorln("Start DNS server(TCP) error: %s", err.Error())
-			return
-		}
-
+	l, err := lc.Listen(context.Background(), "tcp", addr)
+	if err != nil {
+		log.Errorln("Start DNS server(TCP) error: %s", err.Error())
+		server.failed = true
+	} else {
 		log.Infoln("DNS server(TCP) listening at: %s", l.Addr().String())
 		server.tcpServer = &D.Server{Addr: addr, Listener: l, Handler: server.TCPHandler()}
-		_ = server.tcpServer.ActivateAndServe()
-	}()
-
+		go server.tcpServer.ActivateAndServe()
+	}
 }

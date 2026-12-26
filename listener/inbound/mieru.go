@@ -1,7 +1,10 @@
 package inbound
 
 import (
+	"context"
 	"fmt"
+	"io"
+	"net"
 	"strconv"
 	"sync"
 
@@ -21,7 +24,48 @@ type Mieru struct {
 	*Base
 	option *MieruOption
 	server mieruserver.Server
+	lc     *mieruListenConfig
 	mu     sync.Mutex
+}
+
+// mieruListenConfig remembers the sockets of the server. The server closes them
+// some time after Stop returned, and until then the same port can't be opened
+// again, which left the listener down after a reload that changes its options.
+type mieruListenConfig struct {
+	C.InboundListenConfig
+	mu      sync.Mutex
+	sockets []io.Closer
+}
+
+func (l *mieruListenConfig) Listen(ctx context.Context, network, address string) (net.Listener, error) {
+	listener, err := l.InboundListenConfig.Listen(ctx, network, address)
+	if err == nil {
+		l.add(listener)
+	}
+	return listener, err
+}
+
+func (l *mieruListenConfig) ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
+	pc, err := l.InboundListenConfig.ListenPacket(ctx, network, address)
+	if err == nil {
+		l.add(pc)
+	}
+	return pc, err
+}
+
+func (l *mieruListenConfig) add(socket io.Closer) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.sockets = append(l.sockets, socket)
+}
+
+func (l *mieruListenConfig) close() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, socket := range l.sockets {
+		_ = socket.Close()
+	}
+	l.sockets = nil
 }
 
 type MieruOption struct {
@@ -39,7 +83,8 @@ func NewMieru(option *MieruOption) (*Mieru, error) {
 		return nil, err
 	}
 
-	config, err := buildMieruServerConfig(option, base.ports)
+	lc := &mieruListenConfig{InboundListenConfig: option.ListenConfig()}
+	config, err := buildMieruServerConfig(option, base.ports, lc)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build mieru server config: %w", err)
 	}
@@ -52,6 +97,7 @@ func NewMieru(option *MieruOption) (*Mieru, error) {
 		Base:   base,
 		option: option,
 		server: s,
+		lc:     lc,
 	}, nil
 }
 
@@ -65,6 +111,7 @@ func (m *Mieru) Listen(tunnel C.Tunnel) error {
 
 	if !m.server.IsRunning() {
 		if err := m.server.Start(); err != nil {
+			m.lc.close()
 			return fmt.Errorf("failed to start mieru server: %w", err)
 		}
 	}
@@ -99,6 +146,7 @@ func (m *Mieru) Close() error {
 	defer m.mu.Unlock()
 
 	if m.server.IsRunning() {
+		defer m.lc.close()
 		return m.server.Stop()
 	}
 
@@ -111,7 +159,7 @@ func (o MieruOption) Equal(config C.InboundConfig) bool {
 	return optionToString(o) == optionToString(config)
 }
 
-func buildMieruServerConfig(option *MieruOption, ports utils.IntRanges[uint16]) (*mieruserver.ServerConfig, error) {
+func buildMieruServerConfig(option *MieruOption, ports utils.IntRanges[uint16], lc C.InboundListenConfig) (*mieruserver.ServerConfig, error) {
 	if err := validateMieruOption(option); err != nil {
 		return nil, fmt.Errorf("failed to validate mieru option: %w", err)
 	}
@@ -156,7 +204,6 @@ func buildMieruServerConfig(option *MieruOption, ports utils.IntRanges[uint16]) 
 	if option.TCPIdleTimeoutSecond != 0 {
 		advancedSettings.TcpIdleTimeout = proto.String(strconv.Itoa(option.TCPIdleTimeoutSecond) + "s")
 	}
-	lc := option.ListenConfig()
 	return &mieruserver.ServerConfig{
 		Config: &mierupb.ServerConfig{
 			ListenIPAddress:  proto.String(option.Listen),

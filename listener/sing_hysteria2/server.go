@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
@@ -27,6 +28,7 @@ import (
 	"github.com/metacubex/http"
 	"github.com/metacubex/http/httputil"
 	"github.com/metacubex/quic-go"
+	"github.com/metacubex/quic-go/quicvarint"
 	"github.com/metacubex/sing-quic/hysteria2"
 	"github.com/metacubex/sing-quic/hysteria2/realm"
 	E "github.com/metacubex/sing/common/exceptions"
@@ -38,6 +40,7 @@ type Listener struct {
 	config       LC.Hysteria2Server
 	udpListeners []net.PacketConn
 	services     []*hysteria2.Service[string]
+	cancel       context.CancelFunc
 }
 
 func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (*Listener, error) {
@@ -60,7 +63,7 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
 		return nil, err
 	}
 
-	sl = &Listener{false, config, nil, nil}
+	sl = &Listener{config: config}
 
 	tlsConfig := &tls.Config{
 		Time:       ntp.Now,
@@ -156,6 +159,7 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
 		}
 	}
 	var realmOptions *realm.Options
+	var realmReached atomic.Bool
 	if config.RealmOpts.Enable {
 		httpTLSClientConfig, err := ca.GetTLSConfig(ca.Option{
 			TLSConfig: &tls.Config{
@@ -176,7 +180,7 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
 			Token:       config.RealmOpts.Token,
 			RealmID:     config.RealmOpts.RealmID,
 			STUNServers: config.RealmOpts.STUNServers,
-			HTTPClient: &http.Client{Transport: &http.Transport{
+			HTTPClient: &http.Client{Transport: &realmTransport{reached: &realmReached, RoundTripper: &http.Transport{
 				DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 					return inner.HandleTcp(tunnel, address, config.RealmOpts.Proxy)
 				},
@@ -187,7 +191,14 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
 				IdleConnTimeout:       90 * time.Second,
 				TLSHandshakeTimeout:   10 * time.Second,
 				ExpectContinueTimeout: 1 * time.Second,
-			}},
+				// the heartbeats have no timeout of their own: without these a
+				// connection that died silently holds them, and the realm is gone
+				ResponseHeaderTimeout: 10 * time.Second,
+				HTTP2: &http.HTTP2Config{
+					SendPingTimeout: 15 * time.Second,
+					PingTimeout:     15 * time.Second,
+				},
+			}}},
 			Resolver: func(ctx context.Context, host string, ipv4, ipv6 bool) ([]netip.Addr, error) {
 				if ipv4 && !ipv6 {
 					return resolver.LookupIPv4WithResolver(ctx, host, resolver.ProxyServerHostResolver)
@@ -206,6 +217,10 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
 		config.UdpMTU = 1200 - 3
 	}
 
+	// quic-go panics on a window out of range
+	if config.InitialStreamReceiveWindow > quicvarint.Max || config.InitialConnectionReceiveWindow > quicvarint.Max {
+		return nil, errors.New("initial receive window is too large")
+	}
 	quicConfig := &quic.Config{
 		InitialStreamReceiveWindow:     config.InitialStreamReceiveWindow,
 		MaxStreamReceiveWindow:         config.MaxStreamReceiveWindow,
@@ -253,6 +268,7 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
 
 		ul, err := lc.ListenPacket(context.Background(), "udp", addr)
 		if err != nil {
+			_ = sl.Close()
 			return nil, err
 		}
 
@@ -268,11 +284,53 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
 		}()
 	}
 
+	if realmOptions != nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		sl.cancel = cancel
+		go retryRealm(ctx, service, &realmReached)
+	}
+
 	return sl, nil
+}
+
+// realmTransport notes when the realm server accepted a request.
+type realmTransport struct {
+	http.RoundTripper
+	reached *atomic.Bool
+}
+
+func (t *realmTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	response, err := t.RoundTripper.RoundTrip(request)
+	if err == nil && response.StatusCode/100 == 2 {
+		t.reached.Store(true)
+	}
+	return response, err
+}
+
+// retryRealm repeats the first registration until it succeeds. The service
+// gives up when its STUN servers can't be reached, as happens when the network
+// is not up yet, and only renews a registration that has worked.
+func retryRealm(ctx context.Context, service *hysteria2.Service[string], reached *atomic.Bool) {
+	ticker := time.NewTicker(20 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if reached.Load() {
+				return
+			}
+			service.Reset()
+		}
+	}
 }
 
 func (l *Listener) Close() error {
 	l.closed = true
+	if l.cancel != nil {
+		l.cancel()
+	}
 	var retErr error
 	for _, service := range l.services {
 		err := service.Close()

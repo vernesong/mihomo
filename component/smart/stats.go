@@ -1613,26 +1613,24 @@ func (s *Store) CheckHostStatus(group, config string, hostFailLimit int) (map[st
 				})
 			}
 		}
+
+		// UpdateHostStatus writes these maps concurrently, read them before unlocking.
+		if codeSet := cacheHS.Codes[2]; codeSet != nil && codeSet.NodeHosts != nil {
+			for nodeName, nodeEntry := range codeSet.Nodes {
+				if nodeEntry == 0 || nodeEntry-now > int64((HostFailureNodeTTL-hostStatusRetryAfter).Seconds()) {
+					continue
+				}
+				h, ok := codeSet.NodeHosts[nodeName]
+				if !ok || h == "" {
+					continue
+				}
+				if _, ok := result[wildcardTarget]; !ok {
+					result[wildcardTarget] = make(map[string]string)
+				}
+				result[wildcardTarget][nodeName] = h
+			}
+		}
 		cacheHS.mu.Unlock()
-
-		codeSet, ok := cacheHS.Codes[2]
-		if !ok || codeSet == nil || codeSet.NodeHosts == nil {
-			continue
-		}
-
-		for nodeName, nodeEntry := range codeSet.Nodes {
-			if nodeEntry == 0 || nodeEntry-now > int64((HostFailureNodeTTL-hostStatusRetryAfter).Seconds()) {
-				continue
-			}
-			h, ok2 := codeSet.NodeHosts[nodeName]
-			if !ok2 || h == "" {
-				continue
-			}
-			if _, ok := result[wildcardTarget]; !ok {
-				result[wildcardTarget] = make(map[string]string)
-			}
-			result[wildcardTarget][nodeName] = h
-		}
 	}
 
 	return result, nil

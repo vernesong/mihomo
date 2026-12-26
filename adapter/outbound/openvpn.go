@@ -357,7 +357,16 @@ func (o *OpenVPN) startLocked(handshakeCtx context.Context) (ipStack, resolver.R
 			IPv6: openVPNPrefixesHas6(push.Prefixes),
 		})
 	}
-	o.startPacketLoops()
+	// The server drops a client it does not hear from, without telling it, so
+	// follow the keepalive it pushes unless the config sets its own.
+	pingInterval, pingRestart := o.config.PingInterval, o.config.PingRestart
+	if pingInterval == 0 {
+		pingInterval = push.Ping
+	}
+	if pingRestart == 0 {
+		pingRestart = push.PingRestart
+	}
+	o.startPacketLoops(pingInterval, pingRestart)
 	return o.tunDevice, o.resolver, nil
 }
 
@@ -389,7 +398,7 @@ func (o *OpenVPN) openPacketIO(ctx context.Context) (ovpn.PacketIO, error) {
 	}
 }
 
-func (o *OpenVPN) startPacketLoops() {
+func (o *OpenVPN) startPacketLoops(pingInterval, pingRestart time.Duration) {
 	runCtx, runCancel := context.WithCancel(o.runCtx)
 	client := o.client
 	tunDevice := o.tunDevice
@@ -451,15 +460,15 @@ func (o *OpenVPN) startPacketLoops() {
 		}
 	}()
 
-	if o.config.PingInterval > 0 {
+	if pingInterval > 0 {
 		go func() {
 			defer stop()
-			ticker := time.NewTicker(o.config.PingInterval)
+			ticker := time.NewTicker(pingInterval)
 			defer ticker.Stop()
 			for runCtx.Err() == nil {
 				select {
 				case <-ticker.C:
-					if sinceSend := client.SinceSend(); sinceSend >= o.config.PingInterval {
+					if sinceSend := client.SinceSend(); sinceSend >= pingInterval {
 						if err := client.WritePing(runCtx); err != nil {
 							if !errors.Is(err, context.Canceled) && !errors.Is(err, net.ErrClosed) {
 								log.Warnln("[OpenVPN](%s) error writing ping packet: %v", o.name, err)
@@ -475,15 +484,16 @@ func (o *OpenVPN) startPacketLoops() {
 		}()
 	}
 
-	if o.config.PingRestart > 0 {
+	if pingRestart > 0 {
 		go func() {
 			defer stop()
-			ticker := time.NewTicker(o.config.PingRestart)
-			defer ticker.Stop()
+			timer := time.NewTimer(pingRestart)
+			defer timer.Stop()
 			for runCtx.Err() == nil {
 				select {
-				case <-ticker.C:
-					if sinceReceive := client.SinceReceive(); sinceReceive >= o.config.PingRestart {
+				case <-timer.C:
+					sinceReceive := client.SinceReceive()
+					if sinceReceive >= pingRestart {
 						log.Warnln(
 							"[OpenVPN](%s) ping-restart timeout: no packet received for %s",
 							o.name,
@@ -491,6 +501,7 @@ func (o *OpenVPN) startPacketLoops() {
 						)
 						return
 					}
+					timer.Reset(pingRestart - sinceReceive)
 				case <-runCtx.Done():
 					return
 				}

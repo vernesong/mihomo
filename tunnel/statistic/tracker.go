@@ -13,6 +13,8 @@ import (
 	C "github.com/metacubex/mihomo/constant"
 
 	"github.com/gofrs/uuid/v5"
+	"github.com/metacubex/sing/common"
+	"github.com/metacubex/sing/common/network"
 )
 
 type Tracker interface {
@@ -59,6 +61,11 @@ type tcpTracker struct {
 
 	uploadBucketWindow   *bucketWindow
 	downloadBucketWindow *bucketWindow
+
+	halfCloseMu   sync.Mutex
+	halfClose     *time.Timer
+	halfCloseSeen int64
+	closed        bool
 }
 
 func (tt *tcpTracker) ID() string {
@@ -133,7 +140,47 @@ func (tt *tcpTracker) UnwrapWriter() (io.Writer, []N.CountFunc) {
 	}}
 }
 
+// halfCloseTimeout ends a connection whose client has finished and whose server
+// has sent nothing for this long. Nothing else would release it, since a node that
+// drops the data still acknowledges the keep-alive probes.
+const halfCloseTimeout = 5 * time.Minute
+
+func (tt *tcpTracker) CloseWrite() error {
+	wc, ok := common.Cast[network.WriteCloser](tt.Conn)
+	if !ok {
+		return tt.Close()
+	}
+	err := wc.CloseWrite()
+	tt.halfCloseMu.Lock()
+	defer tt.halfCloseMu.Unlock()
+	if tt.halfClose == nil && !tt.closed {
+		tt.halfCloseSeen = tt.DownloadTotal.Load()
+		tt.halfClose = time.AfterFunc(halfCloseTimeout, tt.checkHalfClosed)
+	}
+	return err
+}
+
+func (tt *tcpTracker) checkHalfClosed() {
+	tt.halfCloseMu.Lock()
+	download := tt.DownloadTotal.Load()
+	expired := download == tt.halfCloseSeen
+	tt.halfCloseSeen = download
+	if !expired && !tt.closed {
+		tt.halfClose.Reset(halfCloseTimeout)
+	}
+	tt.halfCloseMu.Unlock()
+	if expired {
+		_ = tt.Close()
+	}
+}
+
 func (tt *tcpTracker) Close() error {
+	tt.halfCloseMu.Lock()
+	tt.closed = true
+	if tt.halfClose != nil {
+		tt.halfClose.Stop()
+	}
+	tt.halfCloseMu.Unlock()
 	connErr := tt.Conn.Close()
 	tt.manager.Leave(tt)
 	return connErr

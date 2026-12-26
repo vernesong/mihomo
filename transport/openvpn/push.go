@@ -21,6 +21,11 @@ type PushReply struct {
 	Redirect  bool
 	BlockIPv6 bool
 
+	// Ping and PingRestart are the keepalive intervals pushed by the server
+	// ("keepalive" on its side). Zero when they were not pushed.
+	Ping        time.Duration
+	PingRestart time.Duration
+
 	// DataCiphers is the list of data channel ciphers pushed by the server
 	// via the "data-ciphers" option (OpenVPN 2.5+).
 	DataCiphers []string
@@ -127,6 +132,10 @@ func parsePushReplyInner(message string) (*PushReply, error) {
 				}
 				reply.PeerID = uint32(id)
 			}
+		case "ping":
+			reply.Ping = parsePushSeconds(fields)
+		case "ping-restart":
+			reply.PingRestart = parsePushSeconds(fields)
 		case "redirect-gateway":
 			reply.Redirect = true
 		case "block-ipv6":
@@ -168,6 +177,19 @@ func parsePushReplyInner(message string) (*PushReply, error) {
 		}
 	}
 	return reply, nil
+}
+
+// parsePushSeconds returns zero for a value that is missing or unusable, which
+// leaves the option off instead of failing the handshake.
+func parsePushSeconds(fields []string) time.Duration {
+	if len(fields) < 2 {
+		return 0
+	}
+	n, err := strconv.ParseUint(fields[1], 10, 31)
+	if err != nil {
+		return 0
+	}
+	return time.Duration(n) * time.Second
 }
 
 func (p *PushReply) AuthToken() (user, pass string, ok bool) {

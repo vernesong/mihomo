@@ -2,11 +2,13 @@ package dns
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"github.com/metacubex/mihomo/component/resolver"
 	"net"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/deque"
@@ -46,6 +48,7 @@ func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
 		err error
 	}
 	ch := make(chan result, 1)
+	var reused atomic.Bool
 
 	go func() {
 		var msg *D.Msg
@@ -64,6 +67,7 @@ func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
 				t.access.Lock()
 				if t.connections.Len() > 0 {
 					conn = t.connections.PopBack()
+					reused.Store(true)
 				}
 				t.access.Unlock()
 			}
@@ -74,6 +78,7 @@ func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
 					return
 				}
 				isOldConn = false
+				reused.Store(false)
 			}
 
 			dClient := &D.Client{
@@ -90,6 +95,10 @@ func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
 				_ = conn.Close()
 				conn = nil
 				if isOldConn { // retry
+					var netErr net.Error
+					if errors.As(err, &netErr) && netErr.Timeout() {
+						t.ResetConnection()
+					}
 					continue
 				}
 				return
@@ -112,6 +121,11 @@ func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
 
 	select {
 	case <-ctx.Done():
+		if reused.Load() && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			// The other idle connections likely share the dead path. Trying them
+			// one by one would cost a whole query timeout each.
+			t.ResetConnection()
+		}
 		return nil, ctx.Err()
 	case ret := <-ch:
 		return ret.msg, ret.err

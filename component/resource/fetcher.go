@@ -107,6 +107,10 @@ func (f *Fetcher[V]) Initial() (V, error) {
 	}
 
 	if updateErr != nil {
+		if f.vehicle.Type() != P.File && f.interval <= 0 {
+			// there is no pull loop that would try again
+			go f.retryLoop()
+		}
 		return lo.Empty[V](), updateErr
 	}
 
@@ -152,8 +156,10 @@ func (f *Fetcher[V]) loadBuf(buf []byte, hash utils.HashType, updateFile bool) (
 	f.backoff.Reset() // no error, reset backoff
 
 	if updateFile {
-		if err = f.vehicle.Write(buf); err != nil {
-			return lo.Empty[V](), false, err
+		// the file is only a cache: a full or read-only disk must not
+		// keep the downloaded contents from being used
+		if wErr := f.vehicle.Write(buf); wErr != nil {
+			log.Warnln("[Provider] %s save file error: %s", f.Name(), wErr.Error())
 		}
 	}
 	f.updatedAt = now
@@ -203,6 +209,31 @@ func (f *Fetcher[V]) pullLoop(forceUpdate bool) {
 				}
 			}
 			timer.Reset(interval)
+		case <-f.ctx.Done():
+			return
+		}
+	}
+}
+
+// retryLoop repeats a failed first download until something could be loaded.
+func (f *Fetcher[V]) retryLoop() {
+	delay := 10 * time.Second
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	for {
+		select {
+		case <-timer.C:
+			f.updateWithLog()
+			f.loadBufMutex.Lock()
+			loaded := f.hash.IsValid()
+			f.loadBufMutex.Unlock()
+			if loaded {
+				return
+			}
+			if delay *= 2; delay > 5*time.Minute {
+				delay = 5 * time.Minute
+			}
+			timer.Reset(delay)
 		case <-f.ctx.Done():
 			return
 		}

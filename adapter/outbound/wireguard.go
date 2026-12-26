@@ -610,6 +610,14 @@ func (w *WireGuard) updateServerAddr(ctx context.Context) {
 	if w.option.RefreshServerIPInterval != 0 && time.Since(w.serverAddrTime.Load()) > time.Second*time.Duration(w.option.RefreshServerIPInterval) {
 		if w.serverAddrMutex.TryLock() {
 			defer w.serverAddrMutex.Unlock()
+			var applied bool
+			defer func() {
+				if !applied {
+					// Send every address again next time. A new address of another
+					// peer may be recorded there without having reached the device.
+					w.serverAddrMap = make(map[M.Socksaddr]netip.AddrPort)
+				}
+			}()
 			ipcConf, err := w.genIpcConf(ctx, true)
 			if err != nil {
 				log.Warnln("[WG](%s)UpdateServerAddr failed to generate wireguard ipc conf: %s", w.option.Name, err)
@@ -620,6 +628,7 @@ func (w *WireGuard) updateServerAddr(ctx context.Context) {
 				log.Warnln("[WG](%s)UpdateServerAddr failed to update wireguard ipc conf: %s", w.option.Name, err)
 				return
 			}
+			applied = true
 			w.serverAddrTime.Store(time.Now())
 		}
 	}

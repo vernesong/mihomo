@@ -189,19 +189,26 @@ func GetGeneral() *config.General {
 }
 
 func updateListeners(general *config.General, listeners map[string]C.InboundListener, force bool) {
+	if force {
+		listener.SetAllowLan(general.AllowLan)
+		inbound.SetSkipAuthPrefixes(general.SkipAuthPrefixes)
+		inbound.SetAllowedIPs(general.LanAllowedIPs)
+		inbound.SetDisAllowedIPs(general.LanDisAllowedIPs)
+		listener.SetBindAddress(general.BindAddress)
+		listener.CloseMovedPorts(listener.Ports{
+			Port:       general.Port,
+			SocksPort:  general.SocksPort,
+			RedirPort:  general.RedirPort,
+			TProxyPort: general.TProxyPort,
+			MixedPort:  general.MixedPort,
+		})
+	}
+
 	listener.PatchInboundListeners(listeners, tunnel.Tunnel, true)
 	if !force {
 		return
 	}
 
-	allowLan := general.AllowLan
-	listener.SetAllowLan(allowLan)
-	inbound.SetSkipAuthPrefixes(general.SkipAuthPrefixes)
-	inbound.SetAllowedIPs(general.LanAllowedIPs)
-	inbound.SetDisAllowedIPs(general.LanDisAllowedIPs)
-
-	bindAddress := general.BindAddress
-	listener.SetBindAddress(bindAddress)
 	listener.ReCreateHTTP(general.Port, tunnel.Tunnel)
 	listener.ReCreateSocks(general.SocksPort, tunnel.Tunnel)
 	listener.ReCreateRedir(general.RedirPort, tunnel.Tunnel)

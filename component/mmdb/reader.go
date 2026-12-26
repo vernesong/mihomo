@@ -73,14 +73,27 @@ func (r IPReader) LookupCode(ipAddress net.IP) []string {
 }
 
 func (r ASNReader) LookupASN(ip net.IP) (string, string) {
+	asnMu.RLock()
+	defer asnMu.RUnlock()
+	return r.lookupASN(ip)
+}
+
+func (r ASNReader) lookupASN(ip net.IP) (string, string) {
+	if r.Reader == nil {
+		return "", ""
+	}
 	switch r.Metadata.DatabaseType {
 	case "GeoLite2-ASN", "DBIP-ASN-Lite (compat=GeoLite2-ASN)":
 		var result GeoLite2
-		_ = r.Lookup(ip, &result)
+		if err := r.Lookup(ip, &result); err != nil || result.AutonomousSystemNumber == 0 {
+			return "", ""
+		}
 		return fmt.Sprint(result.AutonomousSystemNumber), result.AutonomousSystemOrganization
 	case "ipinfo generic_asn_free.mmdb":
 		var result IPInfo
-		_ = r.Lookup(ip, &result)
+		if err := r.Lookup(ip, &result); err != nil || !strings.HasPrefix(result.ASN, "AS") || len(result.ASN) <= 2 {
+			return "", ""
+		}
 		return result.ASN[2:], result.Name
 	default:
 		log.Warnln("Unsupported ASN type: %s", r.Metadata.DatabaseType)

@@ -51,6 +51,16 @@ type baseProvider struct {
 	version     uint32
 }
 
+// Smart can validate a snapshot spanning multiple providers and commit feedback
+// while replacements are excluded. Readers run concurrently, and provider I/O
+// and parsing happen before publication takes the write lock.
+var proxyMembership sync.RWMutex
+
+func HoldProxyMembership() func() {
+	proxyMembership.RLock()
+	return proxyMembership.RUnlock
+}
+
 func (bp *baseProvider) Name() string {
 	return bp.name
 }
@@ -101,6 +111,8 @@ func (bp *baseProvider) RegisterHealthCheckTask(url string, expectedStatus utils
 }
 
 func (bp *baseProvider) setProxies(proxies []C.Proxy) {
+	proxyMembership.Lock()
+	defer proxyMembership.Unlock()
 	bp.mutex.Lock()
 	defer bp.mutex.Unlock()
 	bp.proxies = proxies

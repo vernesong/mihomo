@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"syscall"
+	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/common/sockopt"
@@ -69,7 +70,35 @@ func (l ListenConfig) Listen(ctx context.Context, network, address string) (net.
 	if err != nil {
 		return nil, err
 	}
-	return l.newListenConfig().Listen(ctx, network, address)
+	listener, err := l.newListenConfig().Listen(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	return &retryListener{Listener: listener}, nil
+}
+
+// retryListener waits out temporary errors, such as running out of file
+// descriptors. Many of the users of a listener stop for good on any error.
+type retryListener struct {
+	net.Listener
+}
+
+func (l *retryListener) Accept() (net.Conn, error) {
+	var delay time.Duration
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Temporary() {
+				if delay = delay*2 + 5*time.Millisecond; delay > time.Second {
+					delay = time.Second
+				}
+				time.Sleep(delay)
+				continue
+			}
+			return nil, err
+		}
+		return conn, nil
+	}
 }
 
 func (l ListenConfig) ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {

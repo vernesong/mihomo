@@ -145,6 +145,9 @@ func (c *Conn) Read(b []byte) (int, error) {
 		if len(c.readBuf) > 0 {
 			n := copy(b, c.readBuf)
 			c.readBuf = c.readBuf[n:]
+			if c.deliverLocked() {
+				c.ackDirty = true // tell the peer that the window moved on
+			}
 			c.mu.Unlock()
 			c.wakeFlush()
 			return n, nil
@@ -387,9 +390,11 @@ func (c *Conn) handleOptionLocked(opt segmentOption) {
 	}
 }
 
-func (c *Conn) deliverLocked() {
+// deliverLocked stops while enough is unread, which holds back the receiving
+// window: a peer that sends faster than we read would otherwise fill the memory.
+func (c *Conn) deliverLocked() bool {
 	delivered := false
-	for {
+	for len(c.readBuf) < int(c.cfg.readBuffer()) {
 		seg := c.recvCache[c.recvNext]
 		if seg == nil {
 			break
@@ -402,6 +407,7 @@ func (c *Conn) deliverLocked() {
 	if delivered {
 		c.signalReadLocked()
 	}
+	return delivered
 }
 
 func (c *Conn) processSendingNextLocked(next uint32) {
