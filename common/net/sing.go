@@ -3,6 +3,7 @@ package net
 import (
 	"io"
 	"net"
+	"sync"
 
 	"github.com/metacubex/mihomo/common/net/deadline"
 
@@ -67,27 +68,29 @@ func closeWrite(writer io.Closer) error {
 // Relay copies between left and right bidirectionally.
 // like [bufio.CopyConn] but remove unneeded [context.Context] handle and the cost of [task.Group]
 func Relay(leftConn, rightConn net.Conn) {
-	defer func() {
-		_ = leftConn.Close()
-		_ = rightConn.Close()
-	}()
+	var once sync.Once
+	closeBoth := func() {
+		once.Do(func() {
+			_ = leftConn.Close()
+			_ = rightConn.Close()
+		})
+	}
+	defer closeBoth()
 
+	copySide := func(dst, src net.Conn) {
+		if _, err := bufio.Copy(dst, src); err != nil {
+			// The reverse copy may be blocked writing to src. Closing
+			// dst alone cannot wake that writer.
+			closeBoth()
+			return
+		}
+		_ = closeWrite(dst)
+	}
 	ch := make(chan struct{})
 	go func() {
-		_, err := bufio.Copy(leftConn, rightConn)
-		if err == nil {
-			_ = closeWrite(leftConn)
-		} else {
-			_ = leftConn.Close()
-		}
-		close(ch)
+		defer close(ch)
+		copySide(leftConn, rightConn)
 	}()
-
-	_, err := bufio.Copy(rightConn, leftConn)
-	if err == nil {
-		_ = closeWrite(rightConn)
-	} else {
-		_ = rightConn.Close()
-	}
+	copySide(rightConn, leftConn)
 	<-ch
 }

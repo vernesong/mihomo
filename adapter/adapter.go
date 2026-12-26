@@ -480,11 +480,7 @@ func (p *Proxy) exitProbe(ctx context.Context, rawURL string, wantASN bool, foll
 		result.Key = smart.ExitKey(ip)
 	}
 	if wantASN && ip.IsValid() {
-		// ASNInstance stops the process without a loadable database, so Verify guards it
-		if path := C.Path.ASN(); path != "" && mmdb.Verify(path) {
-			asn, _ := mmdb.ASNInstance().LookupASN(ip.AsSlice())
-			result.ASN = asn
-		}
+		result.ASN, _ = mmdb.LookupASN(ip.AsSlice())
 	}
 	return result, nil
 }

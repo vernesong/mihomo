@@ -184,6 +184,8 @@ func rulesParse(buf []byte, strategy ruleStrategy, format P.RuleFormat) (ruleStr
 	defer pool.PutBuffer(firstLineBuffer)
 	firstLineLength := 0
 
+	hasContent := false
+
 	s := 0 // search start index
 	for s < len(buf) {
 		// search buffer for a new line.
@@ -220,6 +222,7 @@ func rulesParse(buf []byte, strategy ruleStrategy, format P.RuleFormat) (ruleStr
 			if trimLine[0] == '#' { // comment
 				continue
 			}
+			hasContent = true
 			firstLineBuffer.Write(line)
 			if firstLineLength == 0 { // find payload head
 				firstLineLength = firstLineBuffer.Len()
@@ -259,6 +262,18 @@ func rulesParse(buf []byte, strategy ruleStrategy, format P.RuleFormat) (ruleStr
 		}
 
 		strategy.Insert(str)
+	}
+
+	if hasContent && firstLineLength == 0 {
+		// not a rule file, such as an error page: keep the rules in use.
+		// Only an empty list written as "payload: []" is fine without a head.
+		var root map[string]any
+		_ = yaml.Unmarshal(buf, &root)
+		_, hasPayload := root["payload"]
+		_, hasRules := root["rules"]
+		if !hasPayload && !hasRules {
+			return nil, ErrNoPayload
+		}
 	}
 
 	strategy.FinishInsert()

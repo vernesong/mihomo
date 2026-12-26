@@ -42,14 +42,14 @@ type Listener struct {
 
 var _listener *Listener
 
-func New(config LC.VmessServer, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (sl *Listener, err error) {
+func New(config LC.VmessServer, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (created *Listener, err error) {
 	if len(additions) == 0 {
 		additions = []inbound.Addition{
 			inbound.WithInName("DEFAULT-VMESS"),
 			inbound.WithSpecialRules(""),
 		}
 		defer func() {
-			_listener = sl
+			_listener = created
 		}()
 	}
 	h, err := sing.NewListenerHandler(sing.ListenerConfig{
@@ -90,7 +90,7 @@ func New(config LC.VmessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 		return nil, err
 	}
 
-	sl = &Listener{false, config, nil, service}
+	sl := &Listener{false, config, nil, service}
 
 	httpServer := http.Server{
 		IdleTimeout: 30 * time.Second,
@@ -200,7 +200,7 @@ func New(config LC.VmessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 	}
 	if config.WsPath != "" {
 		httpMux := http.NewServeMux()
-		httpMux.HandleFunc(config.WsPath, func(w http.ResponseWriter, r *http.Request) {
+		err = mihomoVMess.HandleWebsocketPath(httpMux, config.WsPath, func(w http.ResponseWriter, r *http.Request) {
 			conn, err := mihomoVMess.StreamUpgradedWebsocketConn(w, r)
 			if err != nil {
 				if errors.Is(err, mihomoVMess.ErrNotWebSocketUpgrade) {
@@ -212,6 +212,9 @@ func New(config LC.VmessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 			}
 			sl.HandleConn(conn, tunnel, additions...)
 		})
+		if err != nil {
+			return nil, err
+		}
 		httpServer.Handler = httpMux
 		httpServer.Protocols.SetHTTP1(true)
 		tlsConfig.NextProtos = append(tlsConfig.NextProtos, "http/1.1")
@@ -252,16 +255,19 @@ func New(config LC.VmessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 		if config.MKCPConfig.Enable {
 			pc, err := lc.ListenPacket(context.Background(), "udp", addr)
 			if err != nil {
+				_ = sl.Close()
 				return nil, err
 			}
 			l, err = mkcp.Listen(context.Background(), pc, config.MKCPConfig.Build())
 			if err != nil {
 				_ = pc.Close()
+				_ = sl.Close()
 				return nil, err
 			}
 		} else {
 			l, err = lc.Listen(context.Background(), "tcp", addr)
 			if err != nil {
+				_ = sl.Close()
 				return nil, err
 			}
 		}
@@ -281,6 +287,7 @@ func New(config LC.VmessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 		if config.MekyaConfig.Enable {
 			l, err = mekya.Listen(context.Background(), l, config.MekyaConfig.Build())
 			if err != nil {
+				_ = sl.Close()
 				return nil, err
 			}
 		}

@@ -1652,6 +1652,12 @@ func mergePushReply(prev, next *PushReply) *PushReply {
 	if !next.BlockIPv6 {
 		next.BlockIPv6 = prev.BlockIPv6
 	}
+	if next.Ping == 0 {
+		next.Ping = prev.Ping
+	}
+	if next.PingRestart == 0 {
+		next.PingRestart = prev.PingRestart
+	}
 	if next.AuthTokenPass == "" {
 		next.AuthTokenPass = prev.AuthTokenPass
 	}

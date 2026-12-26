@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
 	C "github.com/metacubex/mihomo/constant"
@@ -26,6 +29,8 @@ type Ssh struct {
 	config *ssh.ClientConfig
 	client *ssh.Client
 	cMutex sync.Mutex
+
+	probing atomic.Bool
 }
 
 type SshOption struct {
@@ -48,10 +53,30 @@ func (s *Ssh) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, 
 	}
 	c, err := client.DialContext(ctx, "tcp", metadata.RemoteAddress())
 	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			s.probeClient(client)
+		}
 		return nil, err
 	}
 
 	return NewConn(c, s), nil
+}
+
+// probeClient tells a slow destination from a dead connection to the server.
+// Without it the shared client stays in use until TCP gives up on a path that
+// silently drops packets, which takes many minutes. Closing the client makes
+// the goroutine started by connect discard it.
+func (s *Ssh) probeClient(client *ssh.Client) {
+	if !s.probing.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer s.probing.Store(false)
+		timer := time.AfterFunc(C.DefaultTCPTimeout, func() { _ = client.Close() })
+		defer timer.Stop()
+		// Any reply will do, a server that does not know the request rejects it.
+		_, _, _ = client.SendRequest("keepalive@openssh.com", true, nil)
+	}()
 }
 
 func (s *Ssh) connect(ctx context.Context, addr string) (client *ssh.Client, err error) {

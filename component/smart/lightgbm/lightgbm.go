@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -538,47 +539,38 @@ func init() {
 
 func GetModel() *WeightModel {
 	modelOnce.Do(func() {
-		m := &WeightModel{}
+		// Usable right away, predictions fall back to the heuristic until a model is loaded.
+		smartModel = &WeightModel{}
 		modelPath := C.Path.SmartModel()
 
 		if _, err := os.Stat(modelPath); err == nil {
-			if err := m.loadModel(modelPath); err != nil {
-				log.Warnln("[Smart] Model.bin invalid, remove and download: %v", err)
-				if rmErr := os.Remove(modelPath); rmErr != nil {
-					log.Errorln("[Smart] Failed to remove invalid Model.bin: %v", rmErr)
-					return
-				}
-
-				if downloadErr := downloadModel(modelPath); downloadErr != nil {
-					log.Errorln("[Smart] Failed to download Model.bin: %v", downloadErr)
-					return
-				}
-
-				if reloadErr := m.loadModel(modelPath); reloadErr != nil {
-					log.Errorln("[Smart] Failed to load downloaded Model.bin: %v", reloadErr)
-					return
-				}
-
-				log.Infoln("[Smart] Model.bin downloaded and loaded successfully")
-			} else {
+			err := smartModel.loadModel(modelPath)
+			if err == nil {
 				log.Infoln("[Smart] Model file loaded successfully")
+				return
+			}
+			log.Warnln("[Smart] Model.bin invalid, remove and download: %v", err)
+			if rmErr := os.Remove(modelPath); rmErr != nil {
+				log.Errorln("[Smart] Failed to remove invalid Model.bin: %v", rmErr)
+				return
 			}
 		} else {
 			log.Infoln("[Smart] Can't find Model.bin, start download")
-			if downloadErr := downloadModel(modelPath); downloadErr != nil {
-				log.Errorln("[Smart] Can't download Model.bin: %v", downloadErr)
-				return
-			}
-
-			if loadErr := m.loadModel(modelPath); loadErr != nil {
-				log.Errorln("[Smart] Failed to load downloaded Model.bin: %v", loadErr)
-				return
-			}
-
-			log.Infoln("[Smart] Download Model.bin finish")
 		}
 
-		smartModel = m
+		// The config is still being parsed here. The model is optional and an
+		// unreachable download server must not delay the start of the proxy.
+		go func(m *WeightModel) {
+			if err := downloadModel(modelPath); err != nil {
+				log.Errorln("[Smart] Can't download Model.bin: %v", err)
+				return
+			}
+			if err := m.loadModel(modelPath); err != nil {
+				log.Errorln("[Smart] Failed to load downloaded Model.bin: %v", err)
+				return
+			}
+			log.Infoln("[Smart] Download Model.bin finish")
+		}(smartModel)
 	})
 
 	return smartModel
@@ -668,21 +660,31 @@ func downloadModel(path string) (err error) {
 	}
 	defer resp.Body.Close()
 
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o644)
+	// An update can load or replace the file in the meantime, only let it see complete models.
+	f, err := os.CreateTemp(filepath.Dir(path), ".model-*.bin")
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer os.Remove(f.Name())
 	_, err = io.Copy(f, resp.Body)
-
-	return err
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 func GetModelDownloadURL() string {
 	return "https://github.com/vernesong/mihomo/releases/download/LightGBM-Model/Model.bin"
 }
 
-func (m *WeightModel) PredictWeight(input *smart.ModelInput, priorityFactor float64) (float64, bool) {
+// PredictWeight scores a connection with the model, falling back to the heuristic whenever
+// the model cannot answer. A panic anywhere in the model path (feature sizing, transforms,
+// prediction) falls back as well: this runs in the stats goroutine, where an escaping panic
+// would end the process.
+func (m *WeightModel) PredictWeight(input *smart.ModelInput, priorityFactor float64) (weight float64, predicted bool) {
 	if m == nil {
 		return smart.CalculateWeight(input, priorityFactor)
 	}
@@ -691,6 +693,13 @@ func (m *WeightModel) PredictWeight(input *smart.ModelInput, priorityFactor floa
 	if total < smart.DefaultMinSampleCount {
 		return 0, false
 	}
+
+	defer func() {
+		if r := recover(); r != nil {
+			log.Errorln("[Smart] Model prediction panic: %v", r)
+			weight, predicted = smart.CalculateWeight(input, priorityFactor)
+		}
+	}()
 
 	m.mutex.RLock()
 	model := m.model
@@ -719,16 +728,7 @@ func (m *WeightModel) PredictWeight(input *smart.ModelInput, priorityFactor floa
 		features = transforms.ApplyTransforms(features)
 	}
 
-	var prediction float64
-
-	defer func() {
-		if r := recover(); r != nil {
-			log.Errorln("[Smart] Model prediction panic: %v", r)
-			prediction, _ = smart.CalculateWeight(input, priorityFactor)
-		}
-	}()
-
-	prediction = model.PredictSingle(features, 0)
+	prediction := model.PredictSingle(features, 0)
 
 	if math.IsNaN(prediction) || prediction <= 0 {
 		return smart.CalculateWeight(input, priorityFactor)

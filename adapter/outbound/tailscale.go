@@ -32,6 +32,8 @@ import (
 	"github.com/samber/lo"
 )
 
+const tailscaleExitNodeRetryInterval = 10 * time.Second
+
 type Tailscale struct {
 	*Base
 	server      *tsnet.Server
@@ -258,9 +260,31 @@ func (t *Tailscale) watchBackendState() {
 			}
 		}
 		if exitNodeNeedsStatus && *n.State == ipn.Running {
-			if err := t.applyExitNodePrefs(t.ctx); err != nil {
-				log.Warnln("[Tailscale](%s) set exit node failed: %v", t.Name(), err)
-			}
+			t.setExitNode()
+			return
+		}
+	}
+}
+
+// setExitNode retries until the exit node is accepted: it is refused while the
+// node is missing from the netmap or not advertising yet, and without it the
+// outbound reaches nothing outside the tailnet.
+func (t *Tailscale) setExitNode() {
+	lastErr := ""
+	for {
+		err := t.applyExitNodePrefs(t.ctx)
+		if err == nil || t.ctx.Err() != nil {
+			return
+		}
+		if err.Error() != lastErr {
+			lastErr = err.Error()
+			log.Warnln("[Tailscale](%s) set exit node failed, will keep retrying: %v", t.Name(), err)
+		}
+		timer := time.NewTimer(tailscaleExitNodeRetryInterval)
+		select {
+		case <-timer.C:
+		case <-t.ctx.Done():
+			timer.Stop()
 			return
 		}
 	}

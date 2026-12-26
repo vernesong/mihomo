@@ -5,8 +5,6 @@ import (
 	"os"
 	"time"
 
-	"github.com/metacubex/mihomo/common/atomic"
-
 	"github.com/metacubex/sing/common/buf"
 	"github.com/metacubex/sing/common/bufio"
 	"github.com/metacubex/sing/common/network"
@@ -19,11 +17,8 @@ type connReadResult struct {
 
 type Conn struct {
 	network.ExtendedConn
-	deadline     atomic.TypedValue[time.Time]
-	pipeDeadline PipeDeadline
-	disablePipe  atomic.Bool
-	inRead       atomic.Bool
-	resultCh     chan *connReadResult
+	readDeadline
+	resultCh chan *connReadResult
 }
 
 func IsConn(conn any) bool {
@@ -34,7 +29,7 @@ func IsConn(conn any) bool {
 func NewConn(conn net.Conn) *Conn {
 	c := &Conn{
 		ExtendedConn: bufio.NewExtendedConn(conn),
-		pipeDeadline: MakePipeDeadline(),
+		readDeadline: readDeadline{timer: MakePipeDeadline()},
 		resultCh:     make(chan *connReadResult, 1),
 	}
 	c.resultCh <- nil
@@ -46,34 +41,28 @@ func (c *Conn) Read(p []byte) (n int, err error) {
 	case result := <-c.resultCh:
 		if result != nil {
 			n = copy(p, result.buffer)
-			err = result.err
 			if n >= len(result.buffer) {
+				err = result.err
 				c.resultCh <- nil // finish cache read
 			} else {
 				result.buffer = result.buffer[n:]
 				c.resultCh <- result // push back for next call
 			}
 			return
-		} else {
-			c.resultCh <- nil
-			break
 		}
-	case <-c.pipeDeadline.Wait():
+		// Keep the slot until the pending read publishes its result. Reacquiring
+		// it here could consume another reader's bytes as an empty slot.
+		if c.beginRead() {
+			go c.pipeRead(len(p))
+			return c.Read(p)
+		}
+		c.resultCh <- nil
+	case <-c.timer.Wait():
 		return 0, os.ErrDeadlineExceeded
 	}
 
-	if c.disablePipe.Load() {
-		return c.ExtendedConn.Read(p)
-	} else if c.deadline.Load().IsZero() {
-		c.inRead.Store(true)
-		defer c.inRead.Store(false)
-		return c.ExtendedConn.Read(p)
-	}
-
-	<-c.resultCh
-	go c.pipeRead(len(p))
-
-	return c.Read(p)
+	defer c.endRead()
+	return c.ExtendedConn.Read(p)
 }
 
 func (c *Conn) pipeRead(size int) {
@@ -90,47 +79,41 @@ func (c *Conn) ReadBuffer(buffer *buf.Buffer) (err error) {
 	select {
 	case result := <-c.resultCh:
 		if result != nil {
-			n, _ := buffer.Write(result.buffer)
-			err = result.err
-
-			if n >= len(result.buffer) {
-				c.resultCh <- nil // finish cache read
-			} else {
-				result.buffer = result.buffer[n:]
-				c.resultCh <- result // push back for next call
+			n, writeErr := buffer.Write(result.buffer)
+			result.buffer = result.buffer[n:]
+			// The relay discards a buffer returned with an error. Deliver the
+			// terminal error on the next read, after all cached bytes are used.
+			if len(result.buffer) != 0 || (n > 0 && result.err != nil) {
+				c.resultCh <- result
+				return writeErr
 			}
-			return
-		} else {
 			c.resultCh <- nil
-			break
+			return result.err
 		}
-	case <-c.pipeDeadline.Wait():
+		if c.beginRead() {
+			go c.pipeRead(buffer.FreeLen())
+			return c.ReadBuffer(buffer)
+		}
+		c.resultCh <- nil
+	case <-c.timer.Wait():
 		return os.ErrDeadlineExceeded
 	}
 
-	if c.disablePipe.Load() {
-		return c.ExtendedConn.ReadBuffer(buffer)
-	} else if c.deadline.Load().IsZero() {
-		c.inRead.Store(true)
-		defer c.inRead.Store(false)
-		return c.ExtendedConn.ReadBuffer(buffer)
+	defer c.endRead()
+	return c.ExtendedConn.ReadBuffer(buffer)
+}
+
+func (c *Conn) SetDeadline(t time.Time) error {
+	if c.set(t) {
+		return c.ExtendedConn.SetDeadline(t)
 	}
-
-	<-c.resultCh
-	go c.pipeRead(buffer.FreeLen())
-
-	return c.ReadBuffer(buffer)
+	return c.ExtendedConn.SetWriteDeadline(t)
 }
 
 func (c *Conn) SetReadDeadline(t time.Time) error {
-	if c.disablePipe.Load() {
-		return c.ExtendedConn.SetReadDeadline(t)
-	} else if c.inRead.Load() {
-		c.disablePipe.Store(true)
+	if c.set(t) {
 		return c.ExtendedConn.SetReadDeadline(t)
 	}
-	c.deadline.Store(t)
-	c.pipeDeadline.Set(t)
 	return nil
 }
 
@@ -146,7 +129,7 @@ func (c *Conn) ReaderReplaceable() bool {
 	default:
 		return false // pipe reading
 	}
-	return c.disablePipe.Load() || c.deadline.Load().IsZero()
+	return c.replaceable()
 }
 
 func (c *Conn) WriterReplaceable() bool {

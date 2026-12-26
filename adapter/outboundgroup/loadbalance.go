@@ -245,6 +245,13 @@ func strategyStickySessions(url string, keyOf keyFn) strategyFn {
 			}
 		}
 
+		// Random retries can repeatedly hit the same dead members.
+		for i, proxy := range proxies {
+			if proxy.AliveForTestUrl(url) {
+				lruCache.Set(key, i)
+				return proxy
+			}
+		}
 		lruCache.Set(key, 0)
 		return proxies[0]
 	}

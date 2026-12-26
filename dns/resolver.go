@@ -47,6 +47,7 @@ type Resolver struct {
 	group                 singleflight.Group[*D.Msg]
 	cache                 dnsCache
 	policy                []dnsPolicy
+	policyClients         []dnsClient // clients that only exist because of policy
 	defaultResolver       *Resolver
 }
 
@@ -87,6 +88,14 @@ func (r *Resolver) LookupIP(ctx context.Context, host string) (ips []netip.Addr,
 	}()
 
 	ips, err = r.lookupIP(ctx, host, D.TypeA)
+	if err != nil {
+		// There is nothing to return without the ipv6 result, so wait for it.
+		ipv6s, open := <-ch
+		if !open {
+			return nil, resolver.ErrIPNotFound
+		}
+		return ipv6s, nil
+	}
 	var waitIPv6 *time.Timer
 	if r != nil && r.ipv6Timeout > 0 {
 		waitIPv6 = time.NewTimer(r.ipv6Timeout)
@@ -95,10 +104,7 @@ func (r *Resolver) LookupIP(ctx context.Context, host string) (ips []netip.Addr,
 	}
 	defer waitIPv6.Stop()
 	select {
-	case ipv6s, open := <-ch:
-		if !open && err != nil {
-			return nil, resolver.ErrIPNotFound
-		}
+	case ipv6s := <-ch:
 		ips = append(ips, ipv6s...)
 	case <-waitIPv6.C:
 		// wait ipv6 result
@@ -408,6 +414,9 @@ func (r *Resolver) ResetConnection() {
 		for _, c := range r.fallback {
 			c.ResetConnection()
 		}
+		for _, c := range r.policyClients {
+			c.ResetConnection()
+		}
 		if dr := r.defaultResolver; dr != nil {
 			dr.ResetConnection()
 		}
@@ -572,7 +581,8 @@ func NewResolver(config Config) (rs Resolvers) {
 		return
 	}
 
-	makePolicy := func(policies []Policy) (dnsPolicies []dnsPolicy) {
+	makePolicy := func(policies []Policy) (dnsPolicies []dnsPolicy, clients []dnsClient) {
+		known := len(nameServerCache)
 		var triePolicy *trie.DomainTrie[[]dnsClient]
 		insertPolicy := func(policy dnsPolicy) {
 			if triePolicy != nil {
@@ -598,6 +608,9 @@ func NewResolver(config Config) (rs Resolvers) {
 			}
 		}
 		insertPolicy(nil)
+		for _, nsc := range nameServerCache[known:] {
+			clients = append(clients, nsc.dnsClient)
+		}
 		return
 	}
 
@@ -606,8 +619,8 @@ func NewResolver(config Config) (rs Resolvers) {
 		main:        cacheTransform(config.Main),
 		cache:       config.newCache(),
 		ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,
-		policy:      makePolicy(config.Policy),
 	}
+	r.policy, r.policyClients = makePolicy(config.Policy)
 	r.defaultResolver = defaultResolver
 	rs.Resolver = r
 
@@ -617,8 +630,8 @@ func NewResolver(config Config) (rs Resolvers) {
 			main:        cacheTransform(config.ProxyServer),
 			cache:       config.newCache(),
 			ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,
-			policy:      makePolicy(config.ProxyServerPolicy),
 		}
+		rs.ProxyResolver.policy, rs.ProxyResolver.policyClients = makePolicy(config.ProxyServerPolicy)
 	}
 
 	if len(config.DirectServer) != 0 {

@@ -157,11 +157,12 @@ func (h *ListenerHandler) NewPacketConnection(ctx context.Context, conn network.
 
 	connID := utils.NewUUIDV4().String() // make a new SNAT key
 
-	defer func() { _ = conn.Close() }()
 	mutex := sync.Mutex{}
 	writer := bufio.NewNetPacketWriter(conn) // a new interface to set nil in defer
 	defer func() {
-		mutex.Lock() // this goroutine must exit after all conn.WritePacket() is not running
+		// WriteBack holds mutex across WriteTo. Close first to unblock a stalled stream.
+		_ = conn.Close()
+		mutex.Lock()
 		defer mutex.Unlock()
 		writer = nil
 	}()

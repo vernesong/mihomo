@@ -9,14 +9,18 @@ import (
 	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
+	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
+	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
 type packetSender struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	ch     chan C.PacketAdapter
+
+	firstReplyBy time.Time // only accessed by Process
 
 	// destination NAT mapping
 	originToTarget map[string]netip.Addr
@@ -83,9 +87,12 @@ func (s *packetSender) processPacket(pc C.PacketConn, packet C.PacketAdapter) {
 		_ = preHandleMetadata(metadata) // error was pre-checked
 		metadata = metadata.Pure()
 		if metadata.Host != "" {
-			// TODO: ResolveUDP may take a long time to block the Process loop
-			//       but we want keep sequence sending so can't open a new goroutine
-			if err := pc.ResolveUDP(s.ctx, metadata); err != nil {
+			// Resolution runs in the ordered send loop. Bound each lookup so
+			// one missing answer cannot block every other destination.
+			ctx, cancel := context.WithTimeout(s.ctx, resolver.DefaultDNSTimeout)
+			err := pc.ResolveUDP(ctx, metadata)
+			cancel()
+			if err != nil {
 				log.Warnln("[UDP] Resolve Ip error: %s", err)
 				return
 			}
@@ -98,7 +105,7 @@ func (s *packetSender) processPacket(pc C.PacketConn, packet C.PacketAdapter) {
 		s.AddMapping(originMetadata, metadata)
 		addr = metadata.UDPAddr()
 	}
-	_ = handleUDPToRemote(packet, pc, addr)
+	_ = s.handleUDPToRemote(packet, pc, addr)
 }
 
 func (s *packetSender) Process(pc C.PacketConn, proxy C.WriteBackProxy) {
@@ -151,7 +158,7 @@ func (s *packetSender) Close() {
 
 func (s *packetSender) DoSniff(metadata *C.Metadata) error { return nil }
 
-func handleUDPToRemote(packet C.UDPPacket, pc C.PacketConn, addr *net.UDPAddr) error {
+func (s *packetSender) handleUDPToRemote(packet C.UDPPacket, pc C.PacketConn, addr *net.UDPAddr) error {
 	if addr == nil {
 		return errors.New("udp addr invalid")
 	}
@@ -159,8 +166,25 @@ func handleUDPToRemote(packet C.UDPPacket, pc C.PacketConn, addr *net.UDPAddr) e
 	if _, err := pc.WriteTo(packet.Data(), addr); err != nil {
 		return err
 	}
-	// reset timeout
-	_ = pc.SetReadDeadline(time.Now().Add(udpTimeout))
+	// Retransmissions must not keep an unanswered Smart DNS or QUIC
+	// mapping alive indefinitely. Resume normal idle expiry after a reply.
+	now := time.Now()
+	idle := now.Add(udpTimeout)
+	if addr.Port == 53 || addr.Port == 443 {
+		if tracker, ok := pc.(statistic.Tracker); ok {
+			info := tracker.Info()
+			if info.Metadata.WildcardTarget != "" && int(info.Metadata.DstPort) == addr.Port && info.DownloadTotal.Load() == 0 {
+				if s.firstReplyBy.IsZero() {
+					s.firstReplyBy = now.Add(2 * C.DefaultUDPTimeout)
+				}
+				_ = pc.SetReadDeadline(s.firstReplyBy)
+				if info.DownloadTotal.Load() == 0 {
+					return nil
+				}
+			}
+		}
+	}
+	_ = pc.SetReadDeadline(idle)
 
 	return nil
 }
@@ -174,11 +198,14 @@ func handleUDPToLocal(writeBack C.WriteBack, pc C.PacketConn, sender C.PacketSen
 	}()
 
 	for {
-		_ = pc.SetReadDeadline(time.Now().Add(udpTimeout))
 		data, put, from, err := pc.WaitReadFrom()
 		if err != nil {
+			if put != nil {
+				put()
+			}
 			return
 		}
+		_ = pc.SetReadDeadline(time.Now().Add(udpTimeout))
 
 		fromUDPAddr, isUDPAddr := from.(*net.UDPAddr)
 		if !isUDPAddr {
