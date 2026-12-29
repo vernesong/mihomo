@@ -2,9 +2,11 @@ package geodata
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -76,6 +78,9 @@ func downloadToPath(url string, path string) (err error) {
 		return
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return errors.New(resp.Status)
+	}
 
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
@@ -159,6 +164,10 @@ func InitGeoIP() error {
 			if err := downloadToPath(MmdbUrl(), C.Path.MMDB()); err != nil {
 				return fmt.Errorf("can't download MMDB: %s", err.Error())
 			}
+			// The first lookup ends the process if the database can't be loaded.
+			if !mmdb.Verify(C.Path.MMDB()) {
+				return errors.New("invalid MMDB database")
+			}
 		}
 		initGeoIP = 2
 	}
@@ -169,26 +178,32 @@ func InitASN() error {
 	asnEnable.Store(true)
 	initASNMutex.Lock()
 	defer initASNMutex.Unlock()
-	if _, err := os.Stat(C.Path.ASN()); os.IsNotExist(err) {
-		log.Infoln("Can't find ASN.mmdb, start download")
-		if err := downloadToPath(ASNUrl(), C.Path.ASN()); err != nil {
-			return fmt.Errorf("can't download ASN.mmdb: %s", err.Error())
-		}
-		log.Infoln("Download ASN.mmdb finish")
-		initASN = false
-	}
-	if !initASN {
-		if !mmdb.Verify(C.Path.ASN()) {
-			log.Warnln("ASN invalid, remove and download")
-			if err := os.Remove(C.Path.ASN()); err != nil {
-				return fmt.Errorf("can't remove invalid ASN: %s", err.Error())
-			}
-			if err := downloadToPath(ASNUrl(), C.Path.ASN()); err != nil {
-				return fmt.Errorf("can't download ASN: %s", err.Error())
-			}
-		}
+	path := C.Path.ASN()
+	if _, err := os.Stat(path); err == nil && (initASN || mmdb.Verify(path)) {
 		initASN = true
+		return nil
 	}
+	initASN = false
+	// Keep partial downloads away from active readers and verify before replacing.
+	file, err := os.CreateTemp(filepath.Dir(path), ".asn-*.mmdb")
+	if err != nil {
+		return err
+	}
+	tmp := file.Name()
+	defer os.Remove(tmp)
+	if err := file.Close(); err != nil {
+		return err
+	}
+	if err := downloadToPath(ASNUrl(), tmp); err != nil {
+		return fmt.Errorf("can't download ASN: %w", err)
+	}
+	if !mmdb.Verify(tmp) {
+		return fmt.Errorf("invalid ASN database")
+	}
+	if err := mmdb.ReplaceASN(func() error { return os.Rename(tmp, path) }); err != nil {
+		return err
+	}
+	initASN = true
 	return nil
 }
 

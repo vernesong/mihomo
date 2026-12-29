@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/metacubex/mihomo/common/contextutils"
 	"github.com/metacubex/mihomo/transport/hysteria/obfs"
 	"github.com/metacubex/mihomo/transport/hysteria/pmtud_fix"
 	"github.com/metacubex/mihomo/transport/hysteria/transport"
@@ -18,6 +19,7 @@ import (
 	"github.com/metacubex/quic-go/congestion"
 	"github.com/metacubex/randv2"
 	"github.com/metacubex/tls"
+	"golang.org/x/sync/semaphore"
 )
 
 var (
@@ -40,7 +42,7 @@ type Client struct {
 	quicConfig *quic.Config
 
 	quicSession    *quic.Conn
-	reconnectMutex sync.Mutex
+	reconnectMutex *semaphore.Weighted
 	closed         bool
 
 	udpSessionMutex sync.RWMutex
@@ -55,6 +57,7 @@ func NewClient(serverAddr string, serverPorts string, protocol string, auth []by
 	obfuscator obfs.Obfuscator, hopInterval time.Duration, fastOpen bool) (*Client, error) {
 	quicConfig.DisablePathMTUDiscovery = quicConfig.DisablePathMTUDiscovery || pmtud_fix.DisablePathMTUDiscovery
 	c := &Client{
+		reconnectMutex:    semaphore.NewWeighted(1),
 		transport:         transport,
 		serverAddr:        serverAddr,
 		serverPorts:       serverPorts,
@@ -85,7 +88,10 @@ func (c *Client) connectToServer(dialer utils.PacketDialer) error {
 		_ = qs.CloseWithError(closeErrorCodeProtocol, "protocol error")
 		return err
 	}
+	// The server may never answer the hello
+	_ = stream.SetDeadline(time.Now().Add(protocolTimeout))
 	ok, msg, err := c.handleControlStream(qs, stream)
+	_ = stream.SetDeadline(time.Time{})
 	if err != nil {
 		_ = qs.CloseWithError(closeErrorCodeProtocol, "protocol error")
 		return err
@@ -152,9 +158,38 @@ func (c *Client) handleMessage(qs *quic.Conn) {
 	}
 }
 
-func (c *Client) openStreamWithReconnect(dialer utils.PacketDialer) (*quic.Conn, *wrappedQUICStream, error) {
-	c.reconnectMutex.Lock()
-	defer c.reconnectMutex.Unlock()
+// openStreamWithReconnect returns once ctx is done. The session is shared, so
+// connecting goes on for the other callers when this one gives up.
+func (c *Client) openStreamWithReconnect(ctx context.Context, dialer utils.PacketDialer) (*quic.Conn, *wrappedQUICStream, error) {
+	if err := c.reconnectMutex.Acquire(ctx, 1); err != nil {
+		return nil, nil, err
+	}
+	type result struct {
+		session *quic.Conn
+		stream  *wrappedQUICStream
+		err     error
+	}
+	ch := make(chan result)
+	go func() {
+		session, stream, err := c.openStreamLocked(dialer)
+		c.reconnectMutex.Release(1)
+		select {
+		case ch <- result{session, stream, err}:
+		case <-ctx.Done():
+			if err == nil {
+				_ = stream.Close()
+			}
+		}
+	}()
+	select {
+	case res := <-ch:
+		return res.session, res.stream, res.err
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	}
+}
+
+func (c *Client) openStreamLocked(dialer utils.PacketDialer) (*quic.Conn, *wrappedQUICStream, error) {
 	if c.closed {
 		return nil, nil, ErrClosed
 	}
@@ -184,11 +219,32 @@ func (c *Client) openStreamWithReconnect(dialer utils.PacketDialer) (*quic.Conn,
 	return c.quicSession, &wrappedQUICStream{stream}, err
 }
 
-func (c *Client) DialTCP(host string, port uint16, dialer utils.PacketDialer) (net.Conn, error) {
-	session, stream, err := c.openStreamWithReconnect(dialer)
+// interruptStream aborts the request exchange on stream when ctx is done.
+// The returned function detaches ctx again and reports its error if it fired.
+func interruptStream(ctx context.Context, stream *wrappedQUICStream) func() error {
+	stop := contextutils.AfterFunc(ctx, func() {
+		_ = stream.SetDeadline(time.Now())
+	})
+	return func() error {
+		if !stop() {
+			return ctx.Err()
+		}
+		return nil
+	}
+}
+
+func (c *Client) DialTCP(ctx context.Context, host string, port uint16, dialer utils.PacketDialer) (_ net.Conn, err error) {
+	session, stream, err := c.openStreamWithReconnect(ctx, dialer)
 	if err != nil {
 		return nil, err
 	}
+	detach := interruptStream(ctx, stream)
+	defer func() {
+		if ctxErr := detach(); ctxErr != nil {
+			_ = stream.Close()
+			err = ctxErr
+		}
+	}()
 	// Send request
 	err = WriteClientRequest(stream, ClientRequest{
 		UDP:  false,
@@ -223,11 +279,12 @@ func (c *Client) DialTCP(host string, port uint16, dialer utils.PacketDialer) (n
 	}, nil
 }
 
-func (c *Client) DialUDP(dialer utils.PacketDialer) (UDPConn, error) {
-	session, stream, err := c.openStreamWithReconnect(dialer)
+func (c *Client) DialUDP(ctx context.Context, dialer utils.PacketDialer) (UDPConn, error) {
+	session, stream, err := c.openStreamWithReconnect(ctx, dialer)
 	if err != nil {
 		return nil, err
 	}
+	detach := interruptStream(ctx, stream)
 	// Send request
 	err = WriteClientRequest(stream, ClientRequest{
 		UDP: true,
@@ -239,6 +296,9 @@ func (c *Client) DialUDP(dialer utils.PacketDialer) (UDPConn, error) {
 	// Read response
 	var sr *ServerResponse
 	sr, err = ReadServerResponse(stream)
+	if ctxErr := detach(); ctxErr != nil {
+		err = ctxErr
+	}
 	if err != nil {
 		_ = stream.Close()
 		return nil, err
@@ -277,8 +337,8 @@ func (c *Client) DialUDP(dialer utils.PacketDialer) (UDPConn, error) {
 }
 
 func (c *Client) Close() error {
-	c.reconnectMutex.Lock()
-	defer c.reconnectMutex.Unlock()
+	_ = c.reconnectMutex.Acquire(context.Background(), 1)
+	defer c.reconnectMutex.Release(1)
 	var err error
 	if c.quicSession != nil {
 		err = c.quicSession.CloseWithError(closeErrorCodeGeneric, "")

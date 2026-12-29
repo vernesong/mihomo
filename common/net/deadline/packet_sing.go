@@ -1,8 +1,7 @@
 package deadline
 
 import (
-	"os"
-	"runtime"
+	"io"
 
 	"github.com/metacubex/mihomo/common/net/packet"
 
@@ -34,68 +33,43 @@ func NewEnhanceSingPacketConn(pc packet.EnhanceSingPacketConn) packet.EnhanceSin
 
 var _ packet.EnhanceSingPacketConn = (*EnhanceSingPacketConn)(nil)
 
-type singReadResult struct {
-	buffer      *buf.Buffer
-	destination M.Socksaddr
-	err         error
-}
-
 type singPacketConn struct {
 	netPacketConn  *NetPacketConn
 	singPacketConn packet.SingPacketConn
 }
 
 func (c *singPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
-FOR:
 	for {
-		select {
-		case result := <-c.netPacketConn.resultCh:
-			if result != nil {
-				if result, ok := result.(*singReadResult); ok {
-					destination = result.destination
-					err = result.err
-					n, _ := buffer.Write(result.buffer.Bytes())
-					result.buffer.Advance(n)
-					if result.buffer.IsEmpty() {
-						result.buffer.Release()
-					}
-					c.netPacketConn.resultCh <- nil // finish cache read
-					return
-				}
-				c.netPacketConn.resultCh <- result // another type of read
-				runtime.Gosched()                  // allowing other goroutines to run
-				continue FOR
-			} else {
-				c.netPacketConn.resultCh <- nil
-				break FOR
-			}
-		case <-c.netPacketConn.pipeDeadline.Wait():
-			return M.Socksaddr{}, os.ErrDeadlineExceeded
+		result, start := c.netPacketConn.nextRead()
+		if start {
+			go c.pipeReadPacket(buffer.FreeLen())
+			continue
 		}
+		if result == nil {
+			defer c.netPacketConn.endRead()
+			return c.singPacketConn.ReadPacket(buffer)
+		}
+		return result.copyPacket(buffer)
 	}
+}
 
-	if c.netPacketConn.disablePipe.Load() {
-		return c.singPacketConn.ReadPacket(buffer)
-	} else if c.netPacketConn.deadline.Load().IsZero() {
-		c.netPacketConn.inRead.Store(true)
-		defer c.netPacketConn.inRead.Store(false)
-		destination, err = c.singPacketConn.ReadPacket(buffer)
-		return
+func (r *readResult) copyPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
+	if r.put != nil {
+		defer r.put()
 	}
-
-	<-c.netPacketConn.resultCh
-	go c.pipeReadPacket(buffer.FreeLen())
-
-	return c.ReadPacket(buffer)
+	n, err := buffer.Write(r.data)
+	if r.err != nil {
+		err = r.err
+	} else if n != len(r.data) {
+		err = io.ErrShortBuffer
+	}
+	return M.SocksaddrFromNet(r.addr), err
 }
 
 func (c *singPacketConn) pipeReadPacket(pLen int) {
 	buffer := buf.NewSize(pLen)
 	destination, err := c.singPacketConn.ReadPacket(buffer)
-	result := &singReadResult{}
-	result.destination = destination
-	result.err = err
-	c.netPacketConn.resultCh <- result
+	c.netPacketConn.resultCh <- &readResult{data: buffer.Bytes(), put: buffer.Release, addr: destination, err: err}
 }
 
 func (c *singPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
@@ -118,59 +92,48 @@ var _ N.PacketReadWaiter = (*singPacketReadWaiter)(nil)
 type singPacketReadWaiter struct {
 	netPacketConn    *NetPacketConn
 	packetReadWaiter N.PacketReadWaiter
+	options          N.ReadWaitOptions
 }
 
-type singWaitReadResult singReadResult
-
 func (c *singPacketReadWaiter) InitializeReadWaiter(options N.ReadWaitOptions) (needCopy bool) {
+	c.options = options
 	return c.packetReadWaiter.InitializeReadWaiter(options)
 }
 
 func (c *singPacketReadWaiter) WaitReadPacket() (buffer *buf.Buffer, destination M.Socksaddr, err error) {
-FOR:
 	for {
-		select {
-		case result := <-c.netPacketConn.resultCh:
-			if result != nil {
-				if result, ok := result.(*singWaitReadResult); ok {
-					buffer = result.buffer
-					destination = result.destination
-					err = result.err
-					c.netPacketConn.resultCh <- nil // finish cache read
-					return
-				}
-				c.netPacketConn.resultCh <- result // another type of read
-				runtime.Gosched()                  // allowing other goroutines to run
-				continue FOR
-			} else {
-				c.netPacketConn.resultCh <- nil
-				break FOR
-			}
-		case <-c.netPacketConn.pipeDeadline.Wait():
-			return nil, M.Socksaddr{}, os.ErrDeadlineExceeded
+		result, start := c.netPacketConn.nextRead()
+		if start {
+			go c.pipeWaitReadPacket()
+			continue
 		}
+		if result == nil {
+			defer c.netPacketConn.endRead()
+			return c.packetReadWaiter.WaitReadPacket()
+		}
+		if result.waitBuffer != nil {
+			return result.waitBuffer, M.SocksaddrFromNet(result.addr), result.err
+		}
+		if result.err != nil && len(result.data) == 0 {
+			if result.put != nil {
+				result.put()
+			}
+			return nil, M.SocksaddrFromNet(result.addr), result.err
+		}
+		buffer = c.options.NewPacketBuffer()
+		destination, err = result.copyPacket(buffer)
+		c.options.PostReturn(buffer)
+		return
 	}
-
-	if c.netPacketConn.disablePipe.Load() {
-		return c.packetReadWaiter.WaitReadPacket()
-	} else if c.netPacketConn.deadline.Load().IsZero() {
-		c.netPacketConn.inRead.Store(true)
-		defer c.netPacketConn.inRead.Store(false)
-		return c.packetReadWaiter.WaitReadPacket()
-	}
-
-	<-c.netPacketConn.resultCh
-	go c.pipeWaitReadPacket()
-
-	return c.WaitReadPacket()
 }
 
 func (c *singPacketReadWaiter) pipeWaitReadPacket() {
 	buffer, destination, err := c.packetReadWaiter.WaitReadPacket()
-	result := &singWaitReadResult{}
-	result.buffer = buffer
-	result.destination = destination
-	result.err = err
+	result := &readResult{waitBuffer: buffer, addr: destination, err: err}
+	if buffer != nil {
+		result.data = buffer.Bytes()
+		result.put = buffer.Release
+	}
 	c.netPacketConn.resultCh <- result
 }
 

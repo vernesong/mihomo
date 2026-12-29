@@ -419,6 +419,10 @@ func decryptQUICInitialPacket(b []byte, hdrLen, packetEnd int, labels quicLabels
 	if hdrLen+4+16 > packetEnd {
 		return nil, -1, errNotQUIC
 	}
+	// cache holds the mask, the header and the payload, and panics when it overflows
+	if block.BlockSize()+packetEnd > cache.FreeLen() {
+		return nil, -1, errNotQUIC
+	}
 
 	mask := cache.Extend(block.BlockSize())
 	block.Encrypt(mask, b[hdrLen+4:hdrLen+4+16])

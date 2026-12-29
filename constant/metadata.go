@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
 )
 
 // SOCKS address types as defined in RFC 1928 section 5.
@@ -224,6 +225,8 @@ type Metadata struct {
 	ExitGeoIP      string     `json:"exitGeoIP"`      // ExitGeoIP is the region the node chosen by the smart group really lands in
 	ExitIPASN      string     `json:"exitIPASN"`      // ExitIPASN is the network the node chosen by the smart group runs on
 
+	SmartRuleTarget string `json:"-"` // Original rule before Smart derives an ASN or site key.
+
 	RawSrcAddr net.Addr `json:"-"`
 	RawDstAddr net.Addr `json:"-"`
 	// Only domain rule
@@ -290,17 +293,45 @@ func (m *Metadata) RuleHost() string {
 // when dialing proxy connection in DNSMapping mode.
 func (m *Metadata) Pure() *Metadata {
 	if (m.DNSMode == DNSMapping || m.DNSMode == DNSHosts) && m.DstIP.IsValid() {
-		copyM := *m
+		copyM := m.Clone()
 		copyM.Host = ""
-		return &copyM
+		return copyM
 	}
 
 	return m
 }
 
 func (m *Metadata) Clone() *Metadata {
+	smartBlockMu.RLock()
+	defer smartBlockMu.RUnlock()
 	copyM := *m
 	return &copyM
+}
+
+// MarshalJSON snapshots SmartBlock under the same lock as Clone. Connection
+// listings can be encoded while a Smart group or the API is closing a tracker.
+func (m *Metadata) MarshalJSON() ([]byte, error) {
+	type plainMetadata Metadata
+	return json.Marshal((*plainMetadata)(m.Clone()))
+}
+
+// smartBlockMu guards Metadata.SmartBlock. It is the one Metadata field that is written after
+// a connection is tracked, by other goroutines (the Smart group force-closing a connection,
+// the API blocking one) while the connection's own close callback reads it.
+var smartBlockMu sync.RWMutex
+
+// GetSmartBlock reads SmartBlock; use it instead of the field for any tracked connection.
+func (m *Metadata) GetSmartBlock() string {
+	smartBlockMu.RLock()
+	defer smartBlockMu.RUnlock()
+	return m.SmartBlock
+}
+
+// SetSmartBlock writes SmartBlock; use it instead of the field for any tracked connection.
+func (m *Metadata) SetSmartBlock(v string) {
+	smartBlockMu.Lock()
+	defer smartBlockMu.Unlock()
+	m.SmartBlock = v
 }
 
 func (m *Metadata) AddrPort() netip.AddrPort {

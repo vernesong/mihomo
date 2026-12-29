@@ -156,7 +156,6 @@ func (p *path) ASN() string {
 			continue
 		} else {
 			if strings.EqualFold(fi.Name(), "ASN.mmdb") {
-				ASNName = fi.Name()
 				return P.Join(p.homeDir, fi.Name())
 			}
 		}

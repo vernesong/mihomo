@@ -23,7 +23,12 @@ import (
 
 type DialFunc func(ctx context.Context) (net.Conn, error)
 
-const http2NextProtoTLS = "h2"
+const (
+	http2NextProtoTLS = "h2"
+
+	dialTimeout = 5 * time.Second
+	h2Ping      = 15 * time.Second // silence after which HTTP/2 pings the server
+)
 
 type Client struct {
 	ctx    context.Context
@@ -109,6 +114,8 @@ func newH2RoundTripper(h2PoolSize int, dialTLSContext func(context.Context, stri
 			DialTLSContext:     dialTLSContext,
 			DisableCompression: true,
 			Protocols:          protocols,
+			// without pings, sessions keep using a connection whose path has died
+			HTTP2: &http.HTTP2Config{SendPingTimeout: h2Ping},
 		}
 	}
 	if h2PoolSize >= 2 {
@@ -130,6 +137,8 @@ type alpnAwareRoundTripper struct {
 	mu            sync.Mutex
 	connectWithH1 map[string]bool
 	pendingConn   map[pendingConnKey]*pendingConn
+	dialErr       error // of the last failed dial, which ended at dialErrAt
+	dialErrAt     time.Time
 
 	dial DialFunc
 	h1   http.RoundTripper
@@ -183,10 +192,14 @@ func (r *alpnAwareRoundTripper) shouldConnectWithH1(addr string) bool {
 }
 
 func (r *alpnAwareRoundTripper) dialOrGetTLSWithExpectedALPN(ctx context.Context, addr string, expectedH2 bool) (net.Conn, error) {
+	begin := time.Now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.pendingConn == nil {
 		return nil, net.ErrClosed
+	}
+	if begin.Before(r.dialErrAt) { // that dial failed for all who waited for it
+		return nil, r.dialErr
 	}
 	if r.connectWithH1[addr] == expectedH2 {
 		return nil, errUnexpectedALPN
@@ -195,8 +208,13 @@ func (r *alpnAwareRoundTripper) dialOrGetTLSWithExpectedALPN(ctx context.Context
 		return conn, nil
 	}
 
-	conn, err := r.dial(ctx)
+	// http.Transport doesn't cancel a dial along with its request, so a server
+	// that never answers the handshake would hold the lock forever.
+	dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+	conn, err := r.dial(dialCtx)
+	cancel()
 	if err != nil {
+		r.dialErr, r.dialErrAt = err, time.Now()
 		return nil, err
 	}
 	tlsState := tlsC.GetTLSConnectionState(conn)

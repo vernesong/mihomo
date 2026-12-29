@@ -187,7 +187,9 @@ func New(options Options) (*Pool, error) {
 		cycle:   false,
 		ipnet:   options.IPNet,
 	}
-	if options.Persistence {
+	// Without a cache file, for example because another process holds it, nothing
+	// would be stored and no fake ip could be mapped back to its host.
+	if options.Persistence && cachefile.Cache().DB != nil {
 		pool.store = newCachefileStore(cachefile.Cache(), options.IPNet)
 	} else {
 		pool.store = newMemoryStore(options.Size)

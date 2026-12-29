@@ -297,6 +297,11 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 					IdleConnTimeout:       90 * time.Second,
 					TLSHandshakeTimeout:   10 * time.Second,
 					ExpectContinueTimeout: 1 * time.Second,
+					// a connection that died silently must not be used again and again
+					HTTP2: &http.HTTP2Config{
+						SendPingTimeout: 15 * time.Second,
+						PingTimeout:     15 * time.Second,
+					},
 				},
 			},
 			Resolver: func(ctx context.Context, host string, ipv4, ipv6 bool) ([]netip.Addr, error) {

@@ -360,12 +360,33 @@ func serialDialContext(ctx context.Context, network string, ips []netip.Addr, po
 		return nil, ErrorNoIpAddress
 	}
 	var errs []error
-	for _, ip := range ips {
-		if conn, err := dialContext(ctx, network, ip, port, opt); err == nil {
-			return conn, nil
-		} else {
-			errs = append(errs, err)
+	for i, ip := range ips {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
+		// A silent first address must not consume every subsequent attempt.
+		// Keep the original deadline for the last (or only) address.
+		attempt := ctx
+		var cancel context.CancelFunc
+		if deadline, ok := ctx.Deadline(); ok && i+1 < len(ips) {
+			remaining := time.Until(deadline)
+			budget := remaining / time.Duration(len(ips)-i)
+			if budget < time.Second {
+				budget = time.Second
+			}
+			if budget > remaining*2/3 {
+				budget = remaining * 2 / 3
+			}
+			attempt, cancel = context.WithTimeout(ctx, budget)
+		}
+		conn, err := dialContext(attempt, network, ip, port, opt)
+		if cancel != nil {
+			cancel()
+		}
+		if err == nil {
+			return conn, nil
+		}
+		errs = append(errs, err)
 	}
 	return nil, errors.Join(errs...)
 }
@@ -399,8 +420,14 @@ func parseAddr(ctx context.Context, network, address string, preferResolver reso
 	if err != nil {
 		return nil, "-1", fmt.Errorf("dns resolve failed: %w", err)
 	}
+	// The resolver may return a shared hosts or cache entry.
+	copied := false
 	for i, ip := range ips {
 		if ip.Is4In6() {
+			if !copied {
+				ips = append([]netip.Addr(nil), ips...)
+				copied = true
+			}
 			ips[i] = ip.Unmap()
 		}
 	}

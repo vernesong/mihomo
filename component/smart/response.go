@@ -39,6 +39,8 @@ const (
 	probeMaxBlockTTL = 30 * time.Minute
 
 	ReasonForbidden     = "forbidden"
+	reasonProbeTimeout  = "probe timed out"
+	reasonOverloaded    = "overloaded"
 	ReasonOriginError   = "origin error"
 	ReasonEdgeError     = "edge error"
 	ReasonCertAuthority = "unknown certificate authority"
@@ -116,7 +118,7 @@ type (
 
 	probeNodeKey struct {
 		target string
-		node   string
+		node   any
 	}
 
 	probeWindow struct {
@@ -179,7 +181,7 @@ func ClassifyResponse(status int, header http.Header, body []byte, now time.Time
 		return ignore("method not allowed")
 	case status >= 500:
 		if _, ok := parseRetryAfter(header.Get("Retry-After"), now); ok {
-			return record(rateLimitTTL(header, now), "overloaded")
+			return record(rateLimitTTL(header, now), reasonOverloaded)
 		}
 		if isEdgeAnswer(body) {
 			return record(probeTransientBlockTTL, ReasonEdgeError)
@@ -190,6 +192,19 @@ func ClassifyResponse(status int, header http.Header, body []byte, now time.Time
 	default:
 		return ignore("unknown status")
 	}
+}
+
+// AfterData keeps explicit restrictions and recovery evidence. An independent
+// robots.txt failure alone cannot establish that a data-bearing flow stalled.
+func (v Verdict) AfterData() Verdict {
+	if v.Unproven {
+		return ignore(v.Reason)
+	}
+	switch v.Reason {
+	case ReasonForbidden, ReasonOriginError, ReasonEdgeError, reasonProbeTimeout, reasonOverloaded:
+		return ignore(v.Reason)
+	}
+	return v
 }
 
 // RegionEvidence reports whether a refusal may be pooled per region: an answer that blames
@@ -215,7 +230,7 @@ func ClassifyProbeError(err error) Verdict {
 		return record(probeDefaultBlockTTL, ReasonCertAuthority)
 	}
 	if isTimeout(err) {
-		return record(probeTransientBlockTTL, "probe timed out")
+		return record(probeTransientBlockTTL, reasonProbeTimeout)
 	}
 	return unproven("probe failed")
 }
@@ -319,11 +334,11 @@ func (t *ProbeThrottle) ensureMaps() {
 	}
 }
 
-func (t *ProbeThrottle) nodeState(target, node string) *probeNodeState {
+func (t *ProbeThrottle) nodeState(target string, node any) *probeNodeState {
 	return t.nodes[probeNodeKey{target: target, node: node}]
 }
 
-func (t *ProbeThrottle) ensureNodeState(target, node string, now time.Time) *probeNodeState {
+func (t *ProbeThrottle) ensureNodeState(target string, node any, now time.Time) *probeNodeState {
 	key := probeNodeKey{target: target, node: node}
 	state := t.nodes[key]
 	if state == nil {
@@ -333,7 +348,7 @@ func (t *ProbeThrottle) ensureNodeState(target, node string, now time.Time) *pro
 	return state
 }
 
-func (t *ProbeThrottle) AllowNode(target, node string, now time.Time) bool {
+func (t *ProbeThrottle) AllowNode(target string, node any, now time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -471,7 +486,7 @@ func (t *hostBackoff) pruneLocked(nowNano int64) {
 	}
 }
 
-func (t *ProbeThrottle) NoteFailure(target, node string, now time.Time) {
+func (t *ProbeThrottle) NoteFailure(target string, node any, now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -486,7 +501,7 @@ func (t *ProbeThrottle) NoteFailure(target, node string, now time.Time) {
 	state.lastFailure = now
 }
 
-func (t *ProbeThrottle) MarkPending(target, node string, now time.Time) {
+func (t *ProbeThrottle) MarkPending(target string, node any, now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -497,7 +512,7 @@ func (t *ProbeThrottle) MarkPending(target, node string, now time.Time) {
 	state.unprovenSince = time.Time{}
 }
 
-func (t *ProbeThrottle) ClearPending(target, node string) {
+func (t *ProbeThrottle) ClearPending(target string, node any) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -506,7 +521,7 @@ func (t *ProbeThrottle) ClearPending(target, node string) {
 	}
 }
 
-func (t *ProbeThrottle) PendingFor(target, node string, now time.Time) time.Duration {
+func (t *ProbeThrottle) PendingFor(target string, node any, now time.Time) time.Duration {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -517,7 +532,7 @@ func (t *ProbeThrottle) PendingFor(target, node string, now time.Time) time.Dura
 	return now.Sub(state.pendingSince)
 }
 
-func (t *ProbeThrottle) MarkUnproven(target, node string, now time.Time) {
+func (t *ProbeThrottle) MarkUnproven(target string, node any, now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -526,7 +541,7 @@ func (t *ProbeThrottle) MarkUnproven(target, node string, now time.Time) {
 	t.ensureNodeState(target, node, now).unprovenSince = now
 }
 
-func (t *ProbeThrottle) ClearUnproven(target, node string) {
+func (t *ProbeThrottle) ClearUnproven(target string, node any) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -535,7 +550,7 @@ func (t *ProbeThrottle) ClearUnproven(target, node string) {
 	}
 }
 
-func (t *ProbeThrottle) Unproven(target, node string) bool {
+func (t *ProbeThrottle) Unproven(target string, node any) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -593,11 +608,14 @@ func TryStartProbe() (func(), bool) {
 
 // A connection that downloaded almost nothing may have been answered with an error or limit page.
 func ResponseProbeEligible(metadata *C.Metadata, downloadTotalMB float64, isUDP bool) bool {
-	return !isUDP &&
+	return !isUDP && downloadTotalMB < responseProbeDownloadThresholdMB && CanProbeHTTPS(metadata)
+}
+
+func CanProbeHTTPS(metadata *C.Metadata) bool {
+	return metadata.NetWork == C.TCP &&
 		metadata.Host != "" &&
 		metadata.Type != C.INNER &&
-		metadata.DstPort == 443 &&
-		downloadTotalMB < responseProbeDownloadThresholdMB
+		metadata.DstPort == 443
 }
 
 // API and CDN subdomains answer the root path with a 403 that says nothing about the node.

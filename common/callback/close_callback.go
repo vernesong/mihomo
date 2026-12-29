@@ -5,6 +5,7 @@ import (
 
 	C "github.com/metacubex/mihomo/constant"
 
+	"github.com/metacubex/sing/common"
 	"github.com/metacubex/sing/common/network"
 )
 
@@ -20,11 +21,12 @@ func (w *closeCallbackConn) Close() error {
 }
 
 func (w *closeCallbackConn) CloseWrite() error {
-	w.closeOnce.Do(w.closeFunc)
-	if wc, ok := w.Conn.(network.WriteCloser); ok {
+	// Match Relay's traversal through the metric wrappers. The peer can
+	// still send a response after FIN, so collect totals only on full close.
+	if wc, ok := common.Cast[network.WriteCloser](w.Conn); ok {
 		return wc.CloseWrite()
 	}
-	return w.Conn.Close()
+	return w.Close()
 }
 
 func (w *closeCallbackConn) ReaderReplaceable() bool {

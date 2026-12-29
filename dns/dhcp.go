@@ -36,8 +36,12 @@ var _ dnsClient = (*dhcpClient)(nil)
 
 // Address implements dnsClient
 func (d *dhcpClient) Address() string {
+	d.lock.Lock()
+	clients := d.clients
+	d.lock.Unlock()
+
 	addrs := make([]string, 0)
-	for _, c := range d.clients {
+	for _, c := range clients {
 		addrs = append(addrs, c.Address())
 	}
 	return strings.Join(addrs, ",")
@@ -54,7 +58,11 @@ func (d *dhcpClient) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg,
 }
 
 func (d *dhcpClient) ResetConnection() {
-	for _, client := range d.clients {
+	d.lock.Lock()
+	clients := d.clients
+	d.lock.Unlock()
+
+	for _, client := range clients {
 		client.ResetConnection()
 	}
 }
@@ -65,7 +73,12 @@ func (d *dhcpClient) resolve(ctx context.Context) ([]dnsClient, error) {
 	invalidated, err := d.invalidate()
 	if err != nil {
 		d.err = err
-	} else if invalidated {
+	} else if d.clients != nil {
+		// The interface is back, the known servers can be used again.
+		d.err = nil
+	}
+
+	if invalidated {
 		done := make(chan struct{})
 
 		d.done = done
@@ -95,8 +108,17 @@ func (d *dhcpClient) resolve(ctx context.Context) ([]dnsClient, error) {
 			close(done)
 
 			d.done = nil
+			if err != nil {
+				// Ask again on the next interface check instead of failing every
+				// query for the whole DHCPTTL, and keep the known servers meanwhile.
+				d.dnsInvalidate = time.Time{}
+				if d.clients == nil {
+					d.err = err
+				}
+				return
+			}
 			d.clients = res
-			d.err = err
+			d.err = nil
 		}()
 	}
 
@@ -145,10 +167,15 @@ func (d *dhcpClient) invalidate() (bool, error) {
 		return false, nil
 	}
 
+	if d.done != nil {
+		// Look at the address again once the running query has ended.
+		return false, nil
+	}
+
 	d.dnsInvalidate = time.Now().Add(DHCPTTL)
 	d.ifaceAddr = addr
 
-	return d.done == nil, nil
+	return true, nil
 }
 
 func newDHCPClient(ifaceName string) *dhcpClient {

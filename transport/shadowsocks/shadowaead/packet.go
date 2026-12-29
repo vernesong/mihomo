@@ -100,7 +100,11 @@ func (c *PacketConn) WaitReadFrom() (data []byte, put func(), addr net.Addr, err
 	if err != nil {
 		return
 	}
-	data, err = Unpack(data[c.Cipher.SaltSize():], data, c)
+	if saltSize := c.Cipher.SaltSize(); len(data) < saltSize {
+		err = ErrShortPacket
+	} else {
+		data, err = Unpack(data[saltSize:], data, c)
+	}
 	if err != nil {
 		if put != nil {
 			put()

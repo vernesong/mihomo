@@ -628,13 +628,20 @@ func PatchInboundListeners(newListenerMap map[string]C.InboundListener, tunnel C
 	inboundMux.Lock()
 	defer inboundMux.Unlock()
 
+	// Close first, so that a port can move to another listener in one reload.
+	for name, oldListener := range inboundListeners {
+		newListener, ok := newListenerMap[name]
+		if ok && oldListener.Config().Equal(newListener.Config()) || !ok && !dropOld {
+			continue
+		}
+		_ = oldListener.Close()
+		// forget it, or it passes for a running one if the new one fails to listen
+		delete(inboundListeners, name)
+	}
+
 	for name, newListener := range newListenerMap {
-		if oldListener, ok := inboundListeners[name]; ok {
-			if !oldListener.Config().Equal(newListener.Config()) {
-				_ = oldListener.Close()
-			} else {
-				continue
-			}
+		if _, ok := inboundListeners[name]; ok {
+			continue
 		}
 		if err := newListener.Listen(tunnel); err != nil {
 			log.Errorln("Listener %s listen err: %s", name, err.Error())
@@ -642,15 +649,66 @@ func PatchInboundListeners(newListenerMap map[string]C.InboundListener, tunnel C
 		}
 		inboundListeners[name] = newListener
 	}
+}
 
-	if dropOld {
-		for name, oldListener := range inboundListeners {
-			if _, ok := newListenerMap[name]; !ok {
-				_ = oldListener.Close()
-				delete(inboundListeners, name)
-			}
-		}
+// CloseMovedPorts closes the listeners of the port options that change or are
+// turned off. Call it before any listener is created, or a port that another one
+// takes over is still in use then and stays down until the next reload.
+func CloseMovedPorts(ports Ports) {
+	moved := func(l C.Listener, port int) bool {
+		return l.RawAddress() != genAddr(bindAddress, port, allowLan)
 	}
+
+	httpMux.Lock()
+	if httpListener != nil && moved(httpListener, ports.Port) {
+		_ = httpListener.Close()
+		httpListener = nil
+	}
+	httpMux.Unlock()
+
+	socksMux.Lock()
+	if socksListener != nil && moved(socksListener, ports.SocksPort) {
+		_ = socksListener.Close()
+		socksListener = nil
+	}
+	if socksUDPListener != nil && moved(socksUDPListener, ports.SocksPort) {
+		_ = socksUDPListener.Close()
+		socksUDPListener = nil
+	}
+	socksMux.Unlock()
+
+	redirMux.Lock()
+	if redirListener != nil && moved(redirListener, ports.RedirPort) {
+		_ = redirListener.Close()
+		redirListener = nil
+	}
+	if redirUDPListener != nil && moved(redirUDPListener, ports.RedirPort) {
+		_ = redirUDPListener.Close()
+		redirUDPListener = nil
+	}
+	redirMux.Unlock()
+
+	tproxyMux.Lock()
+	if tproxyListener != nil && moved(tproxyListener, ports.TProxyPort) {
+		_ = tproxyListener.Close()
+		tproxyListener = nil
+	}
+	if tproxyUDPListener != nil && moved(tproxyUDPListener, ports.TProxyPort) {
+		_ = tproxyUDPListener.Close()
+		tproxyUDPListener = nil
+	}
+	tproxyMux.Unlock()
+
+	mixedMux.Lock()
+	if mixedListener != nil && moved(mixedListener, ports.MixedPort) {
+		_ = mixedListener.Close()
+		mixedListener = nil
+	}
+	if mixedUDPLister != nil && moved(mixedUDPLister, ports.MixedPort) {
+		_ = mixedUDPLister.Close()
+		mixedUDPLister = nil
+	}
+	mixedMux.Unlock()
 }
 
 // GetPorts return the ports of proxy servers

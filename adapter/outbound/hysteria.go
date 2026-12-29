@@ -51,7 +51,7 @@ type Hysteria struct {
 }
 
 func (h *Hysteria) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
-	tcpConn, err := h.client.DialTCP(metadata.String(), metadata.DstPort, h.genHdc(ctx))
+	tcpConn, err := h.client.DialTCP(ctx, metadata.String(), metadata.DstPort, h.genHdc(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -63,7 +63,7 @@ func (h *Hysteria) ListenPacketContext(ctx context.Context, metadata *C.Metadata
 	if err := h.ResolveUDP(ctx, metadata); err != nil {
 		return nil, err
 	}
-	udpConn, err := h.client.DialUDP(h.genHdc(ctx))
+	udpConn, err := h.client.DialUDP(ctx, h.genHdc(ctx))
 	if err != nil {
 		return nil, err
 	}

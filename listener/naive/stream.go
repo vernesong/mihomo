@@ -18,6 +18,7 @@ type streamConn struct {
 	writer     http.ResponseWriter
 	controller *http.ResponseController
 	writeMu    sync.Mutex
+	deadlineMu sync.Mutex
 	closed     atomic.Bool
 }
 
@@ -35,8 +36,17 @@ func (c *streamConn) Write(p []byte) (int, error) {
 }
 
 func (c *streamConn) Close() error {
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
 	if c.closed.Swap(true) {
 		return nil
+	}
+	// A flow-controlled write can prevent the handler from reaching
+	// closeWrapper. Interrupt only an active writer on this stream.
+	if c.writeMu.TryLock() {
+		c.writeMu.Unlock()
+	} else {
+		_ = c.controller.SetWriteDeadline(time.Now())
 	}
 	return c.ReadCloser.Close()
 }
@@ -44,14 +54,13 @@ func (c *streamConn) Close() error {
 // Wait for the last Write and Flush before ServeHTTP returns.
 func (c *streamConn) closeWrapper() {
 	_ = c.Close()
-	if !c.writeMu.TryLock() {
-		_ = c.controller.SetWriteDeadline(time.Now())
-		c.writeMu.Lock()
-	}
+	c.writeMu.Lock()
 	c.writeMu.Unlock()
 }
 
 func (c *streamConn) SetReadDeadline(t time.Time) error {
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
 	if c.closed.Load() {
 		return net.ErrClosed
 	}
@@ -59,6 +68,8 @@ func (c *streamConn) SetReadDeadline(t time.Time) error {
 }
 
 func (c *streamConn) SetWriteDeadline(t time.Time) error {
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
 	if c.closed.Load() {
 		return net.ErrClosed
 	}

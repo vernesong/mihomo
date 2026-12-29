@@ -17,7 +17,12 @@ import (
 	"github.com/metacubex/tls"
 )
 
-const pushers = 4 // pushes in flight per conn
+const (
+	pushers = 4 // pushes in flight per conn
+
+	h2Ping      = 15 * time.Second // silence after which HTTP/2 pings the server
+	h3KeepAlive = 10 * time.Second // as http3 uses without a config of ours
+)
 
 var errStatus = errors.New("httpht: unexpected response")
 
@@ -38,6 +43,9 @@ func NewDialer(url, serverKey string, tc *tls.Config, dial func(ctx context.Cont
 	t.Proxy = nil
 	t.MaxIdleConnsPerHost = 2*pushers + 2
 	t.TLSClientConfig = tc
+	// Without pings, connections would keep sharing a TCP connection whose path
+	// has died until TCP itself gives up on it, many minutes later.
+	t.HTTP2 = &http.HTTP2Config{SendPingTimeout: h2Ping}
 	if dial != nil {
 		t.DialContext = dial
 	}
@@ -48,7 +56,8 @@ func NewDialer(url, serverKey string, tc *tls.Config, dial func(ctx context.Cont
 // share one QUIC connection. listen, if not nil, returns the socket to
 // dial from and the address to reach for the URL's host:port addr.
 func NewH3Dialer(url, serverKey string, tc *tls.Config, listen func(ctx context.Context, addr string) (net.PacketConn, net.Addr, error)) *Dialer {
-	t := &http3.Transport{TLSClientConfig: tc, QUICConfig: &quic.Config{}}
+	// A pull may stay silent for longer than QUIC's idle timeout.
+	t := &http3.Transport{TLSClientConfig: tc, QUICConfig: &quic.Config{KeepAlivePeriod: h3KeepAlive}}
 	if listen != nil {
 		t.Dial = func(ctx context.Context, addr string, tc *tls.Config, qc *quic.Config) (*quic.Conn, error) {
 			c, ra, err := listen(ctx, addr)

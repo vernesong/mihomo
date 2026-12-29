@@ -552,6 +552,18 @@ func IsV2rayHttpUpdate(r *http.Request) bool {
 	return IsWebSocketUpgrade(r) && r.Header.Get("Sec-WebSocket-Key") == ""
 }
 
+// HandleWebsocketPath registers handler for path, turning the panic of
+// http.ServeMux on an invalid path into an error.
+func HandleWebsocketPath(mux *http.ServeMux, path string, handler http.HandlerFunc) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("invalid websocket path %q: %v", path, r)
+		}
+	}()
+	mux.HandleFunc(path, handler)
+	return nil
+}
+
 func StreamUpgradedWebsocketConn(w http.ResponseWriter, r *http.Request) (net.Conn, error) {
 	var conn net.Conn
 	var rw *bufio.ReadWriter

@@ -3,33 +3,32 @@ package deadline
 import (
 	"net"
 	"os"
-	"runtime"
 	"time"
 
-	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/common/net/packet"
+
+	"github.com/metacubex/sing/common/buf"
 )
 
 type readResult struct {
-	data []byte
-	addr net.Addr
-	err  error
+	data       []byte
+	put        func()
+	addr       net.Addr
+	err        error
+	waitBuffer *buf.Buffer
 }
 
 type NetPacketConn struct {
 	net.PacketConn
-	deadline     atomic.TypedValue[time.Time]
-	pipeDeadline PipeDeadline
-	disablePipe  atomic.Bool
-	inRead       atomic.Bool
-	resultCh     chan any
+	readDeadline
+	resultCh chan *readResult
 }
 
 func NewNetPacketConn(pc net.PacketConn) net.PacketConn {
 	npc := &NetPacketConn{
 		PacketConn:   pc,
-		pipeDeadline: MakePipeDeadline(),
-		resultCh:     make(chan any, 1),
+		readDeadline: readDeadline{timer: MakePipeDeadline()},
+		resultCh:     make(chan *readResult, 1),
 	}
 	npc.resultCh <- nil
 	if enhancePC, isEnhance := pc.(packet.EnhancePacketConn); isEnhance {
@@ -63,66 +62,63 @@ func NewNetPacketConn(pc net.PacketConn) net.PacketConn {
 	return npc
 }
 
+// All packet APIs share one pending datagram. A timed-out reader can be
+// replaced by a different API before the underlying read completes.
+func (c *NetPacketConn) nextRead() (result *readResult, start bool) {
+	select {
+	case result = <-c.resultCh:
+	case <-c.timer.Wait():
+		return &readResult{err: os.ErrDeadlineExceeded}, false
+	}
+	if result != nil {
+		c.resultCh <- nil
+		return result, false
+	}
+
+	if c.beginRead() {
+		// Keep the slot until the background reader publishes its result.
+		return nil, true
+	}
+	c.resultCh <- nil
+	return nil, false
+}
+
 func (c *NetPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
-FOR:
 	for {
-		select {
-		case result := <-c.resultCh:
-			if result != nil {
-				if result, ok := result.(*readResult); ok {
-					n = copy(p, result.data)
-					addr = result.addr
-					err = result.err
-					c.resultCh <- nil // finish cache read
-					return
-				}
-				c.resultCh <- result // another type of read
-				runtime.Gosched()    // allowing other goroutines to run
-				continue FOR
-			} else {
-				c.resultCh <- nil
-				break FOR
-			}
-		case <-c.pipeDeadline.Wait():
-			return 0, nil, os.ErrDeadlineExceeded
+		result, start := c.nextRead()
+		if start {
+			go c.pipeReadFrom(len(p))
+			continue
 		}
+		if result == nil {
+			defer c.endRead()
+			return c.PacketConn.ReadFrom(p)
+		}
+		n = copy(p, result.data)
+		if result.put != nil {
+			result.put()
+		}
+		return n, result.addr, result.err
 	}
-
-	if c.disablePipe.Load() {
-		return c.PacketConn.ReadFrom(p)
-	} else if c.deadline.Load().IsZero() {
-		c.inRead.Store(true)
-		defer c.inRead.Store(false)
-		n, addr, err = c.PacketConn.ReadFrom(p)
-		return
-	}
-
-	<-c.resultCh
-	go c.pipeReadFrom(len(p))
-
-	return c.ReadFrom(p)
 }
 
 func (c *NetPacketConn) pipeReadFrom(size int) {
 	buffer := make([]byte, size)
 	n, addr, err := c.PacketConn.ReadFrom(buffer)
-	buffer = buffer[:n]
-	result := &readResult{}
-	result.data = buffer
-	result.addr = addr
-	result.err = err
-	c.resultCh <- result
+	c.resultCh <- &readResult{data: buffer[:n], addr: addr, err: err}
+}
+
+func (c *NetPacketConn) SetDeadline(t time.Time) error {
+	if c.set(t) {
+		return c.PacketConn.SetDeadline(t)
+	}
+	return c.PacketConn.SetWriteDeadline(t)
 }
 
 func (c *NetPacketConn) SetReadDeadline(t time.Time) error {
-	if c.disablePipe.Load() {
-		return c.PacketConn.SetReadDeadline(t)
-	} else if c.inRead.Load() {
-		c.disablePipe.Store(true)
+	if c.set(t) {
 		return c.PacketConn.SetReadDeadline(t)
 	}
-	c.deadline.Store(t)
-	c.pipeDeadline.Set(t)
 	return nil
 }
 
@@ -138,7 +134,7 @@ func (c *NetPacketConn) ReaderReplaceable() bool {
 	default:
 		return false // pipe reading
 	}
-	return c.disablePipe.Load() || c.deadline.Load().IsZero()
+	return c.replaceable()
 }
 
 func (c *NetPacketConn) WriterReplaceable() bool {

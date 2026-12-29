@@ -434,7 +434,8 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		l.routeExcludeAddressMap = make(map[string]*netipx.IPSet)
 
 		if !options.AutoRoute {
-			return nil, E.New("`auto-route` is required by `auto-redirect`")
+			err = E.New("`auto-route` is required by `auto-redirect`")
+			return
 		}
 		disableNFTables, dErr := strconv.ParseBool(os.Getenv("DISABLE_NFTABLES"))
 		l.autoRedirect, err = tun.NewAutoRedirect(tun.AutoRedirectOptions{

@@ -16,12 +16,14 @@ type firstReadCallBackConn struct {
 	read     atomic.Bool
 }
 
+// A local deadline may be reset. Leave the first-read observer armed
+// until an actual read result arrives, including on the buffered path.
 func (c *firstReadCallBackConn) Read(b []byte) (n int, err error) {
 	if c.read.Load() {
 		return c.Conn.Read(b)
 	}
 	defer func() {
-		if c.read.CompareAndSwap(false, true) {
+		if !isConnectionLifecycle(err) && c.read.CompareAndSwap(false, true) {
 			c.callback(err)
 		}
 	}()
@@ -33,7 +35,7 @@ func (c *firstReadCallBackConn) ReadBuffer(buffer *buf.Buffer) (err error) {
 		return c.Conn.ReadBuffer(buffer)
 	}
 	defer func() {
-		if c.read.CompareAndSwap(false, true) {
+		if !isConnectionLifecycle(err) && c.read.CompareAndSwap(false, true) {
 			c.callback(err)
 		}
 	}()
@@ -69,26 +71,41 @@ type firstReadCallBackPacketConn struct {
 	C.PacketConn
 	callback   func(latency int64)
 	firstWrite atomic.Int64
+	earlyReads atomic.Uint64
 	called     atomic.Bool
 }
 
 func (c *firstReadCallBackPacketConn) WriteTo(b []byte, addr net.Addr) (n int, err error) {
+	if c.firstWrite.Load() != 0 {
+		return c.PacketConn.WriteTo(b, addr)
+	}
+	// A peer may reply while WriteTo is still returning. Only pair such a
+	// read with a successful send that was already in progress.
+	before := c.earlyReads.Load()
 	n, err = c.PacketConn.WriteTo(b, addr)
-	if err == nil && c.firstWrite.Load() == 0 {
-		c.firstWrite.CompareAndSwap(0, time.Now().UnixNano())
+	if err == nil && c.firstWrite.CompareAndSwap(0, time.Now().UnixNano()) && c.earlyReads.Load() != before {
+		c.notify(0)
 	}
 	return
+}
+
+func (c *firstReadCallBackPacketConn) notify(latency int64) {
+	if c.called.CompareAndSwap(false, true) {
+		c.callback(latency)
+	}
 }
 
 func (c *firstReadCallBackPacketConn) onRead() {
 	if c.called.Load() {
 		return
 	}
-	if first := c.firstWrite.Load(); first != 0 {
-		if c.called.CompareAndSwap(false, true) {
-			latency := (time.Now().UnixNano() - first) / int64(time.Millisecond)
-			c.callback(latency)
-		}
+	first := c.firstWrite.Load()
+	if first == 0 {
+		c.earlyReads.Add(1)
+		first = c.firstWrite.Load()
+	}
+	if first != 0 {
+		c.notify((time.Now().UnixNano() - first) / int64(time.Millisecond))
 	}
 }
 

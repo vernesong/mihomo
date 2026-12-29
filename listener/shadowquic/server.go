@@ -130,11 +130,12 @@ func New(config LC.ShadowQuicServer, lc C.InboundListenConfig, tunnel C.Tunnel, 
 		Allow0RTT:                      config.ZeroRTT,
 		DisablePathMTUDiscovery:        config.DisableMTUDiscovery,
 	}
-	if config.ReceiveWindowConn == 0 {
+	// quic-go panics on a window out of range, so also replace negative values
+	if config.ReceiveWindowConn <= 0 {
 		quicConfig.InitialStreamReceiveWindow = tuic.DefaultStreamReceiveWindow / 10
 		quicConfig.MaxStreamReceiveWindow = tuic.DefaultStreamReceiveWindow
 	}
-	if config.ReceiveWindow == 0 {
+	if config.ReceiveWindow <= 0 {
 		quicConfig.InitialConnectionReceiveWindow = tuic.DefaultConnectionReceiveWindow / 10
 		quicConfig.MaxConnectionReceiveWindow = tuic.DefaultConnectionReceiveWindow
 	}
@@ -172,6 +173,7 @@ func New(config LC.ShadowQuicServer, lc C.InboundListenConfig, tunnel C.Tunnel, 
 		}
 		ul, err := lc.ListenPacket(context.Background(), "udp", addr)
 		if err != nil {
+			_ = sl.Close()
 			return nil, err
 		}
 		if err := sockopt.UDPReuseaddr(ul); err != nil {
@@ -181,6 +183,7 @@ func New(config LC.ShadowQuicServer, lc C.InboundListenConfig, tunnel C.Tunnel, 
 
 		server, err := shadowquic.NewServer(option, ul)
 		if err != nil {
+			_ = sl.Close()
 			return nil, err
 		}
 		sl.servers = append(sl.servers, server)

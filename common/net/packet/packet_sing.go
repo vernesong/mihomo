@@ -1,6 +1,7 @@
 package packet
 
 import (
+	"fmt"
 	"net"
 
 	"github.com/metacubex/sing/common/buf"
@@ -24,6 +25,13 @@ type enhanceSingPacketConn struct {
 func (c *enhanceSingPacketConn) WaitReadFrom() (data []byte, put func(), addr net.Addr, err error) {
 	var buff *buf.Buffer
 	var dest M.Socksaddr
+	// Some decoders of the libraries behind this panic on a malformed frame. That
+	// must end this connection only, not the whole process.
+	defer func() {
+		if r := recover(); r != nil {
+			data, put, addr, err = nil, nil, nil, fmt.Errorf("malformed packet: %v", r)
+		}
+	}()
 	rwOptions := N.ReadWaitOptions{}
 	if c.packetReadWaiter != nil {
 		c.packetReadWaiter.InitializeReadWaiter(rwOptions)
