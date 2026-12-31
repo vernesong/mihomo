@@ -13,7 +13,6 @@ import (
 	"github.com/metacubex/mihomo/common/cmd"
 	"github.com/metacubex/mihomo/common/lru"
 	"github.com/metacubex/mihomo/common/xsync"
-	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 )
 
@@ -27,7 +26,7 @@ const (
 var (
 	targetCache *lru.LruCache[string, string]
 
-	unwrapCache *lru.LruCache[string, UnwrapMap]
+	pinCache *PinCache
 
 	recordCache *lru.LruCache[string, *AtomicStatsRecord]
 
@@ -51,11 +50,6 @@ var (
 )
 
 type (
-	UnwrapMap struct {
-		Proxies []string `json:"proxies,omitempty"`
-		Ref     string   `json:"ref,omitempty"`
-	}
-
 	NodesWithWeights struct {
 		Nodes   []string  `json:"nodes"`
 		Weights []float64 `json:"weights"`
@@ -77,7 +71,7 @@ func InitCache() {
 	globalCacheParams.mutex.Lock()
 	defer globalCacheParams.mutex.Unlock()
 
-	if unwrapCache != nil {
+	if pinCache != nil {
 		return
 	}
 
@@ -90,11 +84,7 @@ func InitCache() {
 		lru.WithStale[string, string](true),
 	)
 
-	unwrapCache = lru.New[string, UnwrapMap](
-		lru.WithSize[string, UnwrapMap](globalCacheParams.MaxTargets/3),
-		lru.WithAge[string, UnwrapMap](600),
-		lru.WithStale[string, UnwrapMap](true),
-	)
+	pinCache = NewPinCache(globalCacheParams.MaxTargets/3, 10*time.Minute)
 
 	recordCache = lru.New[string, *AtomicStatsRecord](
 		lru.WithSize[string, *AtomicStatsRecord](globalCacheParams.MaxTargets/3),
@@ -191,44 +181,7 @@ func (s *Store) GetPrefetchResult(group, config string, target string, isUDP boo
 	return nil, nil
 }
 
-func (s *Store) StoreUnwrapResult(group, config string, target string, proxies []C.Proxy) {
-	if target == "" || len(proxies) == 0 {
-		return
-	}
-
-	names := make([]string, len(proxies))
-	for i, p := range proxies {
-		names[i] = p.Name()
-	}
-
-	targetKey := FormatDBKey(config, group, target)
-	if existing, expireTime, found := unwrapCache.GetWithExpire(targetKey); !found || len(existing.Proxies) == 0 || expireTime.Before(time.Now()) {
-		unwrapCache.Set(targetKey, UnwrapMap{Proxies: names})
-	}
-}
-
-func (s *Store) GetUnwrapResult(group, config, target string) (proxies []string, expired bool) {
-	if target == "" {
-		return nil, false
-	}
-
-	targetKey := FormatDBKey(config, group, target)
-	if value, expireTime, found := unwrapCache.GetWithExpire(targetKey); found {
-		if len(value.Proxies) > 0 {
-			return value.Proxies, expireTime.Before(time.Now())
-		}
-	}
-
-	return nil, false
-}
-
-func (s *Store) DeleteUnwrapResult(group, config string, target string) {
-	if target == "" {
-		return
-	}
-
-	unwrapCache.Delete(FormatDBKey(config, group, target))
-}
+func (s *Store) Pins() *PinCache { return pinCache }
 
 func (s *Store) UpdateBlockedNodesCache(group, config string, updates map[string]*NodeState) {
 	cacheKey := FormatDBKey(config, group)
@@ -328,7 +281,7 @@ func (s *Store) AdjustCacheParameters() {
 
 	cacheSize := globalCacheParams.MaxTargets / 4
 	targetCache.SetMaxSize(cacheSize)
-	unwrapCache.SetMaxSize(cacheSize)
+	pinCache.resize(cacheSize)
 	recordCache.SetMaxSize(cacheSize)
 	dbResultCache.SetMaxSize(cacheSize)
 	blockedNodesCache.SetMaxSize(cacheSize)
@@ -341,7 +294,7 @@ func (s *Store) clearCache(level string, config string, group string) {
 
 	if level == "all" {
 		targetCache.Clear()
-		unwrapCache.Clear()
+		pinCache.clear()
 		recordCache.Clear()
 		dbResultCache.Clear()
 		blockedNodesCache.Clear()
@@ -352,7 +305,7 @@ func (s *Store) clearCache(level string, config string, group string) {
 	targetCache.Clear()
 
 	if level == "config" {
-		unwrapCache.RemoveByKeyPrefix(FormatDBKey(config) + "/")
+		pinCache.clearScope(config, "")
 		recordCache.RemoveByKeyPrefix(FormatDBKey(KeyTypeStats, config) + "/")
 		for _, kt := range []string{KeyTypeStats, KeyTypeNode, KeyTypePrefetch, KeyTypeRanking, KeyTypeHostFailures} {
 			dbResultCache.RemoveByKeyPrefix(FormatDBKey(kt, config) + "/")
@@ -361,7 +314,7 @@ func (s *Store) clearCache(level string, config string, group string) {
 		hostStatusCache.RemoveByKeyPrefix(FormatDBKey(KeyTypeHostFailures, config) + "/")
 	} else if level == "group" {
 		groupKey := FormatDBKey(config, group) // "smart/{config}/{group}"
-		unwrapCache.RemoveByKeyPrefix(groupKey + "/")
+		pinCache.clearScope(config, group)
 		recordCache.RemoveByKeyPrefix(FormatDBKey(KeyTypeStats, config, group) + "/")
 		for _, kt := range []string{KeyTypeStats, KeyTypeNode, KeyTypePrefetch, KeyTypeRanking, KeyTypeHostFailures} {
 			dbResultCache.Delete(FormatDBKey(kt, config, group))
