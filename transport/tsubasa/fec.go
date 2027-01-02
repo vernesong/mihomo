@@ -1,42 +1,9 @@
 package tsubasa
 
 import (
+	"crypto/subtle"
 	"encoding/binary"
-
-	"github.com/metacubex/mihomo/common/once"
 )
-
-const gfSize = 1 << 8
-
-// The v2 handshake and stream stripes use the same systematic erasure code.
-// Each symbol includes its original length, followed by implicit zero padding.
-// The multiplication table is for the public GF(256) code (polynomial 0x11d).
-var fecTables = once.OnceValues(func() (*[gfSize][gfSize]byte, *[gfSize]byte) {
-	product := new([gfSize][gfSize]byte)
-	reciprocal := new([gfSize]byte)
-	for a := 1; a < gfSize; a++ {
-		v := a
-		for bit := 1; bit < gfSize; bit <<= 1 {
-			for b := 0; b < bit; b++ {
-				product[a][bit+b] = product[a][b] ^ byte(v)
-				if product[a][bit+b] == 1 {
-					reciprocal[a] = byte(bit + b)
-				}
-			}
-			v <<= 1
-			if v >= gfSize {
-				v ^= 0x11d
-			}
-		}
-	}
-	return product, reciprocal
-})
-
-func addScaled(dst, src []byte, mul *[gfSize]byte) {
-	for i, v := range src {
-		dst[i] ^= mul[v]
-	}
-}
 
 // Section 5.11 defines the short repair number. Handshake pieces and
 // stream stripes use generation zero.
@@ -47,47 +14,53 @@ func repairSeed(generation uint32, index int) uint32 {
 	return uint32(v ^ (v >> 33))
 }
 
-func coefficients(seed uint32, count int, legacy bool) []byte {
-	row := make([]byte, count)
-	const step = 0x9e3779b97f4a7c15
-	state := uint64(seed) * step
+func coefficients(seed uint32, row []byte, legacy bool) []byte {
 	if legacy {
-		state = uint64(seed)*2 + 1
-	}
-	var word uint64
-	for i := range row {
-		if legacy {
+		state := uint64(seed)*2 + 1
+		for i := range row {
 			state ^= state << 13
 			state ^= state >> 7
 			state ^= state << 17
-			word = state
-		} else if i%8 == 0 {
-			state += step
-			word = (state ^ (state >> 30)) * 0xbf58476d1ce4e5b9
-			word = (word ^ (word >> 27)) * 0x94d049bb133111eb
-			word ^= word >> 31
+			row[i] = byte(state)
+			if row[i] == 0 {
+				row[i] = 1
+			}
 		}
-		row[i] = byte(word)
-		if row[i] == 0 {
-			row[i] = 1
+		return row
+	}
+
+	// SplitMix64 supplies eight coefficients in little-endian order.
+	const step = 0x9e3779b97f4a7c15
+	const ones = ^uint64(0) / 0xff
+	state := uint64(seed) * step
+	for p := row; len(p) != 0; {
+		state += step
+		word := (state ^ (state >> 30)) * 0xbf58476d1ce4e5b9
+		word = (word ^ (word >> 27)) * 0x94d049bb133111eb
+		word ^= word >> 31
+		// Set zero bytes to one. A borrow can also flag a byte equal
+		// to one, in which case setting its low bit is harmless.
+		word |= ((word - ones) &^ word & (ones << 7)) >> 7
+		if len(p) < 8 {
+			var tail [8]byte
+			binary.LittleEndian.PutUint64(tail[:], word)
+			copy(p, tail[:])
+			break
 		}
-		word >>= 8
+		binary.LittleEndian.PutUint64(p, word)
+		p = p[8:]
 	}
 	return row
 }
 
-// A repair symbol includes the original packet length as a uint16.
+// The v2 handshake and stream stripes use the same systematic erasure code.
+// Each symbol includes its original length as a uint16, followed by the data
+// and implicit zero padding.
 const symbolLengthSize = 2
 
 type repair struct {
 	seed uint32
 	data []byte
-}
-
-func addSymbol(dst, src []byte, mul *[gfSize]byte) {
-	dst[0] ^= mul[byte(len(src)>>8)]
-	dst[1] ^= mul[byte(len(src))]
-	addScaled(dst[symbolLengthSize:], src, mul)
 }
 
 func encodeRepair(packets [][]byte, seed uint32, legacy bool) []byte {
@@ -98,50 +71,139 @@ func encodeRepair(packets [][]byte, seed uint32, legacy bool) []byte {
 		}
 	}
 	out := make([]byte, width+symbolLengthSize)
-	product, _ := fecTables()
-	for i, c := range coefficients(seed, len(packets), legacy) {
-		addSymbol(out, packets[i], &product[c])
-	}
+	var parity fecParity
+	var row [maxFECGroup]byte
+	fecTables().accumulate(&parity, out, packets, coefficients(seed, row[:len(packets)], legacy), nil)
 	return out
 }
 
-// recoverSymbols eliminates known columns before solving for the erasures.
-// A dependent row is harmless. Only commit the result when all lengths fit.
+// A repair starts with zeroes on send and the received symbol on recovery.
+// Keep the length out of the EncodeIdx workspace so the payload can
+// start at the beginning of the scratch buffer.
+func (f *fecCode) accumulate(p *fecParity, out []byte, packets [][]byte, row []byte, scratch *[]byte) {
+	body := out[symbolLengthSize:]
+	width := len(body)
+	useScratch := scratch != nil && width >= minBatchBytes && width%fecBlockSize != 0
+	if useScratch {
+		// Keep tiny tails as-is. Rounding them up costs nearly a full
+		// block per column when EncodeIdx uses its scalar implementation.
+		span := width
+		if width%fecBlockSize > shortRepairTail {
+			span = sourceCapacity(width)
+		}
+		*scratch = extendSymbol((*scratch)[:0], span)
+		body = *scratch
+	}
+
+	// Each retained column can use the aligned workspace independently.
+	// Bytes past width are discarded, even if the input padding is nonzero.
+	var sum byte
+	row = row[:len(packets)]
+	p[0] = body
+	for i, src := range packets {
+		c := row[i]
+		if len(src) == width && width >= fecBlockSize {
+			sum ^= c
+			if cap(src) >= len(body) {
+				src = src[:len(body)]
+			}
+			p[0] = p[0][:len(src)]
+			f.addColumn(p, src, c)
+		} else if len(src) > 0 {
+			f.addLength(out, len(src), c)
+			if scratch != nil && width >= minBatchBytes && width-len(src) <= shortRepairTail && cap(src) >= len(body) {
+				// Unequal halves can still use full blocks. Cancel the
+				// extra bytes that fall inside the transmitted symbol.
+				p[0] = body
+				f.addColumn(p, src[:len(body)], c)
+				f.addShort(body[len(src):width], src[len(src):width], c)
+			} else {
+				f.addScaled(p, body, src, c)
+				p[0] = body
+			}
+		}
+	}
+	p[0] = nil
+	f.addLength(out, width, sum)
+	if useScratch {
+		dst := out[symbolLengthSize:]
+		subtle.XORBytes(dst, dst, body)
+	}
+}
+
+// Handshake pieces and legacy datagram groups need no stripe workspace.
 func recoverSymbols(src [][]byte, repairs []repair, legacy bool) bool {
-	missing := make([]int, 0, len(repairs))
+	return solveSymbols(src, repairs, legacy, nil)
+}
+
+// Eliminate known columns before solving for the erasures. A dependent
+// row is harmless. Only commit the result when all lengths fit.
+func solveSymbols(src [][]byte, repairs []repair, legacy bool, work *stripeFEC) bool {
+	// Most stripes lose only a few symbols. Keep the indices and
+	// pivot slice headers on the stack for those repairs.
+	const smallSolve = 32
+	missing := make([]int, 0, smallSolve)
+	if len(repairs) > cap(missing) {
+		missing = make([]int, 0, min(len(src), len(repairs)))
+	}
+	longest := 0
 	for i, p := range src {
 		if p == nil {
+			if len(missing) == len(repairs) {
+				return false
+			}
 			missing = append(missing, i)
 		}
+		longest = max(longest, len(p))
 	}
 	n := len(missing)
 	if n == 0 {
 		return true
 	}
-	if len(repairs) < n {
-		return false
-	}
-	basis := make([][]byte, n)
 	width := len(repairs[0].data)
-	if width < symbolLengthSize {
+	if width < longest+symbolLengthSize {
 		return false
 	}
-	product, reciprocal := fecTables()
+	var parity *fecParity
+	var scratch *[]byte
+	if work != nil {
+		parity = &work.parity
+		scratch = &work.partial
+	} else {
+		parity = new(fecParity)
+	}
+	basis := make([][]byte, smallSolve)
+	if n > len(basis) {
+		basis = make([][]byte, n)
+	}
+	var coeff [maxFECGroup]byte
+	f := fecTables()
 	rank := 0
-	for _, r := range repairs {
-		if len(r.data) != width {
+	var ready []byte
+	var first int
+	for j, r := range repairs {
+		if len(r.data) != width || n-rank > len(repairs)-j {
 			return false
 		}
-		row := make([]byte, n+width)
-		copy(row[n:], r.data)
-		cs := coefficients(r.seed, len(src), legacy)
-		for i, p := range src {
-			if len(p)+symbolLengthSize > width {
-				return false
+		// Compute the known columns together, leaving elimination in the
+		// original arrival order even if a row turns out to be dependent.
+		if work != nil && !legacy && len(src) >= minBatchColumns && len(ready) == 0 {
+			if start, count := matchingRepairs(repairs[j : j+n-rank]); count >= 2 {
+				first = start
+				ready = work.encodeBatch(nil, src, start, count, width, n)
 			}
-			if p != nil {
-				addSymbol(row[n:], p, &product[cs[i]])
-			}
+		}
+		var row, cs []byte
+		if len(ready) > 0 {
+			row, ready = ready[:n+width], ready[n+width:]
+			cs = repairRows()[first][:len(src)]
+			first++
+			subtle.XORBytes(row[n:], row[n:], r.data)
+		} else {
+			row = make([]byte, n+width)
+			cs = coefficients(r.seed, coeff[:len(src)], legacy)
+			copy(row[n:], r.data)
+			f.accumulate(parity, row[n:], src, cs, scratch)
 		}
 		for i, pos := range missing {
 			row[i] = cs[pos]
@@ -151,13 +213,10 @@ func recoverSymbols(src [][]byte, repairs []repair, legacy bool) bool {
 				continue
 			}
 			if basis[i] != nil {
-				addScaled(row[i:], basis[i][i:], &product[v])
+				f.addScaled(parity, row[i:], basis[i][i:], v)
 				continue
 			}
-			mul := &product[reciprocal[v]]
-			for j := i; j < len(row); j++ {
-				row[j] = mul[row[j]]
-			}
+			f.scale(parity, row[i:], f.inverse[v], scratch)
 			basis[i] = row
 			rank++
 			break
@@ -172,7 +231,7 @@ func recoverSymbols(src [][]byte, repairs []repair, legacy bool) bool {
 	for i := n - 1; i >= 0; i-- {
 		for j := 0; j < i; j++ {
 			if c := basis[j][i]; c != 0 {
-				addScaled(basis[j][n:], basis[i][n:], &product[c])
+				f.addScaled(parity, basis[j][n:], basis[i][n:], c)
 			}
 		}
 		if int(binary.BigEndian.Uint16(basis[i][n:])) > width-symbolLengthSize {

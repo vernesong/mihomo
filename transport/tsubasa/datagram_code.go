@@ -25,24 +25,31 @@ type slidingFEC struct {
 
 type codedSource struct {
 	at   time.Time
-	body []byte
+	body []byte // original length, zero-padded through sourceCapacity
 }
 
 // The sender and receiver retain numbered slots for the same amount of
-// time. On the receive side a nil body is a packet still missing.
+// time. An empty body marks a gap, even if the slot still has storage.
 type sourceWindow struct {
 	first, next uint64
-	slots       []codedSource
+	slots       []codedSource // starts at 64 and doubles, always a power of two
+	parity      fecParity
 }
 
 func (w *sourceWindow) get(n uint64) *codedSource {
 	if n < w.first || n >= w.next {
 		return nil
 	}
-	return &w.slots[n%uint64(len(w.slots))]
+	return w.slot(n)
 }
 
-func (w *sourceWindow) push(body []byte, now time.Time) uint64 {
+// slot is for packet numbers already known to be in the window.
+func (w *sourceWindow) slot(n uint64) *codedSource {
+	return &w.slots[n&uint64(len(w.slots)-1)]
+}
+
+// The caller replaces the old body or marks a gap by clearing its length.
+func (w *sourceWindow) advance(now time.Time) *codedSource {
 	n := w.next
 	if len(w.slots) == 0 {
 		w.first, w.slots = n, make([]codedSource, 64)
@@ -50,7 +57,7 @@ func (w *sourceWindow) push(body []byte, now time.Time) uint64 {
 		if len(w.slots) < maxSources && now.Sub(w.get(w.first).at) < sourceLifetime {
 			slots := make([]codedSource, len(w.slots)*2)
 			for i := w.first; i < n; i++ {
-				slots[i%uint64(len(slots))] = *w.get(i)
+				slots[i&uint64(len(slots)-1)] = *w.get(i)
 			}
 			w.slots = slots
 		} else {
@@ -58,7 +65,17 @@ func (w *sourceWindow) push(body []byte, now time.Time) uint64 {
 		}
 	}
 	w.next++
-	*w.get(n) = codedSource{now, body}
+	x := w.slot(n)
+	x.at = now
+	return x
+}
+
+// push takes ownership of body, including any room for padding.
+func (w *sourceWindow) push(body []byte, now time.Time) uint64 {
+	n := w.next
+	x := w.advance(now)
+	size := sourceCapacity(len(body))
+	x.body = extendSymbol(body, size)[:len(body):size]
 	return n
 }
 
@@ -112,21 +129,66 @@ func sourcePattern(count, available int, share, budget float64) uint16 {
 	return code
 }
 
-// Always cover the newest sources. For older packets the middle
-// three bits select one random source per group of 2^shift packets.
-func selectSources(last, code uint16, visit func(back uint64, scale byte)) {
+// Keep the draws alongside the coefficients so we can check the selected
+// packets before allocating a symbol or multiplying any of their data.
+type sourceSelection struct {
+	scales, draws []byte
+	shift         uint16
+}
+
+func chooseSources(last, code uint16, row []byte) sourceSelection {
 	shift := (code >> seedBits) & maxStrideShift
 	span := sourceCount(code)
 	recent := min(recentSources, span)
+	if shift == 0 {
+		// Every group has one member. No random draws are needed to select it.
+		recent = span
+	}
 	groups := (span - recent) >> shift
-	c := coefficients(repairSeed(uint32(last), int(code)), recent+2*groups, false)
-	for i, x := range c[:recent] {
-		visit(uint64(i), x)
+	// Each extra draw selects from at least two sources, so the
+	// coefficients and draws together fit in span bytes.
+	c := coefficients(repairSeed(uint32(last), int(code)), row[:recent+2*groups], false)
+	return sourceSelection{c[:recent+groups], c[recent+groups:], shift}
+}
+
+// Always cover the newest sources. For older packets each draw selects
+// one random source per group of 2^shift packets.
+func (s sourceSelection) back(i int) uint64 {
+	if i < recentSources || s.shift == 0 {
+		return uint64(i)
 	}
-	for i, draw := range c[recent+groups:] {
-		back := recent + (i << shift) + int(draw>>(8-shift))
-		visit(uint64(back), c[recent+i])
+	group := i - recentSources
+	return uint64(recentSources + (group << s.shift) + int(s.draws[group]>>(8-s.shift)))
+}
+
+// The caller has checked the window and reserved space for the widest
+// selected source. Each EncodeIdx only needs this source's padded prefix.
+func (w *sourceWindow) combine(dst []byte, last uint64, selected sourceSelection) {
+	f := fecTables()
+	p := &w.parity
+	body := dst[symbolLengthSize:]
+	var sum byte
+	p[0] = body
+	for i, scale := range selected.scales {
+		src := w.slot(last - selected.back(i)).body
+		if len(src) == 0 {
+			continue
+		}
+		if len(src) == len(body) {
+			sum ^= scale
+		} else {
+			f.addLength(dst, len(src), scale)
+		}
+		src = src[:sourceCapacity(len(src))]
+		p[0] = p[0][:len(src)]
+		if len(src) < fecBlockSize {
+			f.addShort(p[0], src, scale)
+		} else {
+			f.addColumn(p, src, scale)
+		}
 	}
+	p[0] = nil
+	f.addLength(dst, len(body), sum)
 }
 
 func extendSymbol(b []byte, size int) []byte {

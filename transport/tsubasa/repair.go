@@ -9,6 +9,7 @@ import (
 
 func (g *outputStripe) giveUp() {
 	g.optional, g.target, g.poke = true, 0, 0
+	g.ready = nil
 }
 
 func (g *outputStripe) settled() bool {
@@ -19,7 +20,7 @@ func (g *outputStripe) settled() bool {
 }
 
 func (t *sender) supply(g *outputStripe, target float64) {
-	if t.disableTailRepair || g.done || g.received >= len(g.sources) {
+	if t.disableTailRepair || g.done || g.received >= len(g.sources) || g.on != nil && g.on.budget.credit != 0 {
 		return
 	}
 	g.target, g.ahead = max(g.target, target), true
@@ -80,6 +81,7 @@ func (m *mux) fitsWhole(g *outputStripe) bool {
 func (m *mux) prepareRepair(g *outputStripe) {
 	if g.whole && !g.brief && !m.fitsWhole(g) {
 		g.whole = false
+		g.ready = nil
 		g.repairs = 0
 		g.flying = nil
 	}
@@ -117,12 +119,21 @@ func (m *mux) wantsRepair(g *outputStripe) bool {
 		return false
 	}
 	m.prepareRepair(g)
-	if g.poke > 0 {
+	if m.needsRepair(g, 0) {
 		return true
 	}
-	repairs := len(g.flying)
+	g.target, g.ahead = 0, false
+	return false
+}
+
+// Count only the repairs already allowed by the current loss estimate.
+func (m *mux) needsRepair(g *outputStripe, extra int) bool {
+	if g.poke > extra {
+		return true
+	}
+	repairs := len(g.flying) + extra
 	cost := g.cost()
-	if repairs < 2*cost*len(g.sources)+8 {
+	if g.target > 0 && repairs < 2*cost*len(g.sources)+8 {
 		srcs := 0
 		if g.ahead {
 			srcs = g.flight
@@ -147,11 +158,8 @@ func (m *mux) wantsRepair(g *outputStripe) bool {
 		} else {
 			chance = odds.covered(p, cost, need, srcs, repairs)
 		}
-		if chance < g.target {
-			return true
-		}
+		return chance < g.target
 	}
-	g.target, g.ahead = 0, false
 	return false
 }
 
@@ -205,18 +213,8 @@ func (m *mux) probeRepair(now time.Time) *outputStripe {
 }
 
 func (m *mux) repairPacket(dst []byte, g *outputStripe, l *lane, ride bool) []byte {
-	if g.poke > 0 {
-		g.poke--
-	}
-	packets := g.sources
-	if !g.whole {
-		packets = halves(packets)
-	}
 	index := g.parity
-	seed := repairSeed(0, index)
-	symbol := encodeRepair(packets, seed, false)
-	g.parity++
-
+	width := g.symbolSize()
 	b := m.tx.header(dst)
 	back, span := m.tx.number-g.first, g.last-g.first
 	count := len(g.sources)
@@ -244,10 +242,53 @@ func (m *mux) repairPacket(dst []byte, g *outputStripe, l *lane, ride bool) []by
 			kind = streamFullRepair
 		}
 		b = appendInts(append(b, kind), g.first, span, uint64(count))
-		b = be.AppendUint32(b, seed)
-		b = appendInts(b, uint64(len(symbol)))
+		b = be.AppendUint32(b, repairSeed(0, index))
+		b = appendInts(b, uint64(width))
 	}
-	b = append(b, symbol...)
+	b = m.appendRepairSymbol(b, g, width)
+	if g.poke > 0 {
+		g.poke--
+	}
+	g.parity++
 	g.flying = append(g.flying, repairFlight{m.tx.number, l.id, len(b)})
+	return b
+}
+
+// Precompute only the symbols due now. The sender still checks each
+// packet against the latest ACKs, path MTU and congestion window.
+func (m *mux) appendRepairSymbol(b []byte, g *outputStripe, width int) []byte {
+	if len(g.ready) == 0 {
+		src := g.sources
+		if !g.whole {
+			src = m.tx.fec.symbols(src, len(src), false)
+			defer clearSymbols(src)
+		}
+		if g.parity < repairBatchLimit && g.parity%repairBatchStep == 0 && len(src) >= minBatchColumns {
+			count := 1
+			for count < batchCapacity(g.parity) && m.needsRepair(g, count) {
+				count++
+			}
+			if count > 1 {
+				g.ready = m.tx.fec.encodeBatch(m.tx.repairBuf, src, g.parity, count, width, 0)
+				if g.ready != nil {
+					m.tx.repairBuf = nil
+					g.readyAt = 0
+				}
+			}
+		}
+		if len(g.ready) == 0 {
+			start := len(b)
+			b = append(b, make([]byte, width)...)
+			m.tx.fec.encodeSingle(b[start:], src, g.parity)
+			return b
+		}
+	}
+	// Other stripes can send between these repairs. Return the buffer
+	// only after copying the last symbol into its own packet.
+	b = append(b, g.ready[g.readyAt:g.readyAt+width]...)
+	g.readyAt += width
+	if g.readyAt == len(g.ready) {
+		m.tx.repairBuf, g.ready = g.ready[:0], nil
+	}
 	return b
 }
